@@ -26,7 +26,14 @@ from lisjong.policy_contract import (
     execute_policy_with_trace,
 )
 
-from adapters.discard_policy import DiscardPolicy, Route, training_row
+from adapters.discard_policy import (
+    SUMMARY_SCHEMA,
+    DecisionSummary,
+    DiscardAnalysis,
+    DiscardPolicy,
+    Route,
+    training_row,
+)
 from adapters.games import Game, prepare_games
 
 FIVE = Tile(TileType(TileCategory.MANZU, 5))
@@ -123,6 +130,52 @@ class PolicyTests(unittest.TestCase):
             self.assertIsNone(training_row(decision, choice.action))
         self.assertEqual(self.parent.calls, len(cases))
         self.assertEqual(self.writer.getvalue(), MODEL)
+
+    def test_parent_comparison_is_recorded_without_changing_the_action(self):
+        d = context()
+        red, nine, east, plain, drawn = d.legal_actions
+        policy = DiscardPolicy(
+            self.parent,
+            MODEL,
+            DIGEST,
+            self.writer,
+            BytesIO(b"READY1\n" + RESPONSE * 2),
+            compare_parent=True,
+        )
+        summary = DecisionSummary()
+        self.assertIs(execute_policy_with_trace(policy, d, summary), drawn)
+        agree = replace(d, legal_actions=(drawn, red, nine, east, plain))
+        self.assertIs(execute_policy_with_trace(policy, agree, summary), drawn)
+        forced = replace(d, legal_actions=(red,))
+        self.assertIs(execute_policy_with_trace(policy, forced, summary), red)
+        self.assertEqual(self.parent.calls, 3)  # once per decision, never to act
+        routes = dict.fromkeys((r.value for r in Route), 0)
+        self.assertEqual(
+            summary.document(),
+            {
+                "schema": SUMMARY_SCHEMA,
+                "decisions": 3,
+                "model_decisions": 2,
+                "parent_compared": 2,
+                "parent_disagreements": 1,
+                "routes": {**routes, "model": 2, "parent_forced": 1},
+            },
+        )
+        plain_policy = self.policy()
+        choice = plain_policy.choose_action_with_analysis(d)
+        self.assertIsNone(choice.analysis.parent_action)
+        self.assertEqual(self.parent.calls, 3)
+        before = summary.document()
+        for bad in (
+            NS(analysis=None, selected_action=red),
+            NS(
+                analysis=DiscardAnalysis(Route.FORCED, parent_action=red),
+                selected_action=red,
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                summary.on_decision(bad)
+        self.assertEqual(summary.document(), before)
 
     def test_bad_artifact_or_response_never_falls_back(self):
         for model, digest in [

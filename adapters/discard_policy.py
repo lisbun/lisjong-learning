@@ -1,6 +1,6 @@
 """Optional bridge for an existing Arena host. Single synchronous score stream per policy."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import sha256
 from math import isfinite
@@ -32,6 +32,8 @@ class Route(Enum):
 class DiscardAnalysis(AnalysisTrace):
     route: Route
     logits: tuple[tuple[DiscardAction, float], ...] = ()
+    # The parent's choice for the same decision; only on MODEL routes with compare_parent.
+    parent_action: InternalAction | None = None
 
 
 def _tile(tile: Tile) -> int:
@@ -130,9 +132,12 @@ class DiscardPolicy:
         expected_sha256: str,
         writer: BinaryIO,
         reader: BinaryIO,
+        *,
+        compare_parent: bool = False,
     ):
         check_model(model, expected_sha256)
         self._parent = parent
+        self._compare_parent = compare_parent
         self._writer = writer
         self._reader = reader
         self._send(model)
@@ -152,7 +157,48 @@ class DiscardPolicy:
             )
         request, actions = _request(decision)
         self._send(request)
-        return _response(self._reader.readline(8192), actions)
+        chosen = _response(self._reader.readline(8192), actions)
+        if not self._compare_parent:
+            return chosen
+        # The parent is stateless; its choice is recorded and never used to act.
+        parent = execute_policy(self._parent, decision)
+        return replace(chosen, analysis=replace(chosen.analysis, parent_action=parent))
 
     def choose_action(self, decision: DecisionContext) -> InternalAction:
         return self.choose_action_with_analysis(decision).action
+
+
+SUMMARY_SCHEMA = "lisjong-learning-discard-decision-summary-v1"
+
+
+class DecisionSummary:
+    """`DecisionTraceSink` for one seat of one game: routes and agreement with the parent.
+
+    Counts only. Rejects traces that are not discard-v1 analyses rather than guessing.
+    """
+
+    def __init__(self):
+        self._routes = dict.fromkeys(Route, 0)
+        self._compared = 0
+        self._disagreements = 0
+
+    def on_decision(self, trace) -> None:
+        analysis = trace.analysis
+        if type(analysis) is not DiscardAnalysis:
+            raise ValueError("not a discard-v1 decision analysis")
+        if analysis.parent_action is not None and analysis.route is not Route.MODEL:
+            raise ValueError("a parent comparison exists only on model decisions")
+        self._routes[analysis.route] += 1
+        if analysis.parent_action is not None:
+            self._compared += 1
+            self._disagreements += analysis.parent_action != trace.selected_action
+
+    def document(self) -> dict:
+        return {
+            "schema": SUMMARY_SCHEMA,
+            "decisions": sum(self._routes.values()),
+            "model_decisions": self._routes[Route.MODEL],
+            "parent_compared": self._compared,
+            "parent_disagreements": self._disagreements,
+            "routes": {route.value: count for route, count in self._routes.items()},
+        }

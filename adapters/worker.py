@@ -228,12 +228,18 @@ class WorkerPolicy:
         *,
         timeout: float,
         record: bool = False,
+        compare_parent: bool = False,
     ):
         check_model(model, expected_sha256)  # before spawning anything
         self.process = ScoreProcess(worker, timeout=timeout, record=record)
         try:
             self._policy = DiscardPolicy(
-                parent, model, expected_sha256, self.process, self.process
+                parent,
+                model,
+                expected_sha256,
+                self.process,
+                self.process,
+                compare_parent=compare_parent,
             )
         except BaseException:
             self.process.abort()
@@ -252,6 +258,11 @@ class WorkerPolicy:
 
     def close(self) -> None:
         self.process.close()
+
+    @property
+    def usage(self) -> dict | None:
+        """The worker's own CPU seconds and peak RSS, once closed or aborted."""
+        return self.process.usage
 
     def __enter__(self):
         return self
