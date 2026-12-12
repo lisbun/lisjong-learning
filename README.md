@@ -48,6 +48,10 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-GitHub連携で初期ファイルを作成した段階であり、実際のRust環境での上記コマンドの確認は未実施。
+## 変更の検査
+
+commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。
+
+[CI](.github/workflows/ci.yml) はmain向けPRのheadとmain反映後に同じ検査とfmt・Clippy・テストを実行する。CIは過去のcommitや任意の秘密情報・生データを網羅しない。送信前に変更履歴と内容も確認する。通常のmerge・closeは引き続き個別承認が必要。
 
 開発規則は [AGENTS.md](AGENTS.md) を参照。ソースコード、牌譜、学習済みモデルの公開・ライセンス方針は別々に判断する。
