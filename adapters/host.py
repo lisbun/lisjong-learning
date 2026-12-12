@@ -8,7 +8,8 @@ SHA-256, then for every game and seat:
   after the game (`WorkerError` otherwise) and any error kills and reaps the worker;
 - passes a new `DecisionSummary` to `execute_policy_with_trace` for that seat, and stores
   `document()` as Learning analysis, apart from objective game records;
-- reads `usage` (the worker's CPU seconds and peak RSS) after the game.
+- reads `usage` after the game: the worker's CPU seconds and peak RSS (on Linux an
+  upper bound that includes the parent's image before exec).
 
 `compare_parent=True` also records the parent's choice on model decisions, for the
 disagreement rate. It never changes the action. Inputs are the player-safe
