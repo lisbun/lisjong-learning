@@ -75,9 +75,9 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 
 ## 5. 半荘接続（Arena #630）
 
-接続方式は[Arena #630](https://github.com/lisbun/lisjong-arena/issues/630)で確定した（Arena側の文書は `docs/learning-discard-development.md`）。依存追加・package化はしない。
+接続方式は[Arena #630](https://github.com/lisbun/lisjong-arena/issues/630)で確定し、入口は[Arena PR #631](https://github.com/lisbun/lisjong-arena/pull/631)で実装した（Arena側の文書は `docs/learning-discard-development.md`）。依存追加・package化はしない。
 
-- Arenaは、operatorが指定した本リポジトリのclean checkoutをexact commitで束縛する（top-level、`HEAD` == commit、未追跡・変更なし、`git rev-parse HEAD:adapters` を記録）。
+- Arenaは、operatorが指定した本リポジトリのclean checkoutをexact commitで束縛する（top-level、`HEAD` == commit、未追跡・変更なし、`git rev-parse HEAD:adapters` を記録）。`adapters/` は通常fileだけで、`__init__.py`・ignored file（`__pycache__` 等）があれば拒否される。本リポジトリの試験は `python -B` で実行する。
 - import するのは [host.py](../adapters/host.py) の1 moduleだけで、`INTERFACE_VERSION` と `SUMMARY_SCHEMA` を照合する。workerバイナリとモデルはSHA-256で束縛する。計画時と各半荘の開始時に同じidentityを要求する。
 - interfaceの版を上げる変更（公開名・引数・summaryの形や意味）は `INTERFACE_VERSION`・`SUMMARY_SCHEMA` を変え、Arena側の対応と同時に行う。
 
@@ -91,7 +91,7 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 
 Arenaの入口は半荘ごと・席ごとに親Policyと `WorkerPolicy` を新しく作り、AABBの6配置で走らせ、局単位record（#439）とは別fileにこのsummaryを保存する。Arenaはsummaryの形と件数（判断数 = Policy呼び出し数など）だけを検査し、意味を再計算しない。
 
-確認済み（合成モデル、Linux、試験用seed 20260824、開発・正式seedではない）: 実Rust worker・実親Policy・engineで半荘を完走（placement 0: 5局・約26秒、placement 5: 10局・約49秒）。A席の判断の48〜58%がモデル経路、そのうち52〜63%で親と不一致（合成モデルなので良し悪しの意味はない）。worker CPUは1半荘・1 workerあたり約5〜10 ms。判断時間の席平均はA・Bとも約35〜115 ms / 判断で、大半は親Policy。未回収の子processなし。局recordの保存・読込・局指標の集計まで通る（Arenaのopt-in試験）。
+確認済み（Arena PR #631のhead `2749134`、本リポジトリ `391e500`、合成モデル、Linux、試験用seed 20260824、開発・正式seedではない）: 実Rust worker・実親Policy・engineで半荘を完走（placement 0: 5局・約26秒、placement 5: 10局・約49秒）。A席の判断の48〜58%がモデル経路、そのうち52〜63%で親と不一致（合成モデルなので良し悪しの意味はない）。worker CPUは1半荘・1 workerあたり約5〜10 ms。判断時間の席平均はA・Bとも約35〜115 ms / 判断で、大半は親Policy。未回収の子processなし。局recordの保存・読込・局指標の集計まで通る（Arenaのopt-in試験）。
 
 残り: engine由来の判断で赤五・手出し / ツモ切りが別候補として届くことの個別確認（要求生成・応答・合法性検査は通っている）。seedはArenaの既使用の開発seed（472000〜472006、registry外）に限り、正式評価用seedを使わない。
 
