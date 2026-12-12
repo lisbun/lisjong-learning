@@ -81,16 +81,14 @@ def training_row(d: DecisionContext, teacher: InternalAction) -> bytes | None:
     return f"T1 {_action(teacher)} ".encode("ascii") + request
 
 
-def _response(line: bytes, actions: dict[int, DiscardAction]) -> PolicyDecision:
+def parse_scores(line: bytes, action_ids) -> tuple[int, dict[int, float]]:
+    """Check one `S1` line against the exact requested action IDs."""
     fields = line.split()
-    if (
-        not line.endswith(b"\n")
-        or len(fields) != 2 + len(actions)
-        or fields[0] != b"S1"
-    ):
+    keys = sorted(action_ids)
+    if not line.endswith(b"\n") or len(fields) != 2 + len(keys) or fields[0] != b"S1":
         raise ValueError("invalid score response")
     scores = {}
-    for key, pair in zip(sorted(actions), fields[2:], strict=True):
+    for key, pair in zip(keys, fields[2:], strict=True):
         label, _, raw = pair.partition(b":")
         score = float(raw)
         if label != str(key).encode("ascii") or not isfinite(score):
@@ -100,8 +98,26 @@ def _response(line: bytes, actions: dict[int, DiscardAction]) -> PolicyDecision:
     best = max(scores, key=scores.__getitem__)
     if fields[1] != str(best).encode("ascii"):
         raise ValueError("choice disagrees with logits")
+    return best, scores
+
+
+def _response(line: bytes, actions: dict[int, DiscardAction]) -> PolicyDecision:
+    best, scores = parse_scores(line, actions)
     logits = tuple((actions[k], v) for k, v in scores.items())
     return PolicyDecision(actions[best], DiscardAnalysis(Route.MODEL, logits))
+
+
+def check_model(model: bytes, expected_sha256: str) -> None:
+    """The exact approved artifact bytes, one framed line. Checked before any use."""
+    if (
+        type(model) is not bytes
+        or len(model) > 1024
+        or sha256(model).hexdigest() != expected_sha256
+        or not model.startswith(b"discard-linear-v1 ")
+        or model.count(b"\n") != 1
+        or not model.endswith(b"\n")
+    ):
+        raise ValueError("unexpected model identity or framing")
 
 
 class DiscardPolicy:
@@ -115,15 +131,7 @@ class DiscardPolicy:
         writer: BinaryIO,
         reader: BinaryIO,
     ):
-        if (
-            type(model) is not bytes
-            or len(model) > 1024
-            or sha256(model).hexdigest() != expected_sha256
-            or not model.startswith(b"discard-linear-v1 ")
-            or model.count(b"\n") != 1
-            or not model.endswith(b"\n")
-        ):
-            raise ValueError("unexpected model identity or framing")
+        check_model(model, expected_sha256)
         self._parent = parent
         self._writer = writer
         self._reader = reader

@@ -31,12 +31,25 @@ class Example:
 
 
 @dataclass(frozen=True, slots=True)
+class Summary:
+    """Per-game counts for the run record. Unresolved rows are counted, never imputed."""
+
+    game: Game
+    split: str
+    decisions: int  # non-forced decisions the replay materialized or observed
+    forced: int
+    model_rows: int
+    unresolved: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Partition:
     train: tuple[Example, ...]
     validation: tuple[Example, ...]
+    summaries: tuple[Summary, ...] = ()
 
 
-def _collect(game: Game, replay: Callable) -> list[Example]:
+def _collect(game: Game, replay: Callable, split: str) -> tuple[list, Summary]:
     # An observer may be called before a *later* replay failure. Keep all rows local.
     teachers = dict(game.teachers)
     rows = []
@@ -97,8 +110,24 @@ def _collect(game: Game, replay: Callable) -> list[Example]:
             r.teacher_action_index,
         ):
             raise ValueError("replay row does not match observer")
+    unresolved = tuple(result.unresolved_reasons)
+    if any(
+        type(reason) is not str or type(n) is not int or n < 0
+        for reason, n in unresolved
+    ):
+        raise ValueError("invalid unresolved-row counts")
     # Arena does not emit unresolved decisions. Do not impute them.
-    return rows
+    summary = Summary(game, split, len(expected), forced, len(rows), unresolved)
+    return rows, summary
+
+
+def split_order(games: Sequence[Game]) -> list[Game]:
+    """`discard-split-v1`: the first games in this order are validation."""
+
+    def key(g):
+        return sha256(b"discard-split-v1\0" + g.game_id.encode("utf-8")).digest()
+
+    return sorted(games, key=key)
 
 
 def prepare_games(
@@ -123,14 +152,13 @@ def prepare_games(
         ids.add(g.game_id)
         hashes.add(g.content_sha256)
 
-    def key(g):
-        return sha256(b"discard-split-v1\0" + g.game_id.encode("utf-8")).digest()
-
-    ordered = sorted(games, key=key)
-    validation, train = [], []
+    ordered = split_order(games)
+    validation, train, summaries = [], [], []
     for i, game in enumerate(ordered):
-        target = validation if i < validation_count else train
-        target.extend(_collect(game, replay))
+        split = "validation" if i < validation_count else "train"
+        rows, summary = _collect(game, replay, split)
+        (validation if split == "validation" else train).extend(rows)
+        summaries.append(summary)
     if not train or not validation:
         raise ValueError("empty partition after projection")
-    return Partition(tuple(train), tuple(validation))
+    return Partition(tuple(train), tuple(validation), tuple(summaries))

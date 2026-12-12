@@ -1,6 +1,6 @@
 # 通常打牌モデル v1
 
-[MVP #1 の実装方針](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7653362780) に沿った最初の部品。実データ取得、学習実行、対局を起動するスクリプトは含まない。以下の契約は合成例で検査する。
+[MVP #1 の実装方針](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7653362780) に沿った最初の部品。実データの取得と対局を起動するスクリプトは含まない。初回学習の実行スクリプトと計画は [初回学習・半荘接続の実行準備](initial-run.md) を参照。以下の契約は合成例で検査する。
 
 ## どの手をモデルで選ぶか
 
@@ -35,12 +35,13 @@
 
 `lisjong-learning fit NEW_MODEL_PATH ROW_COUNT` は標準入力の学習行数・内容を確認後、指定先に新規作成する。既存ファイルは上書きしない。成功終了を確認したものだけを保管し、モデルを含む出力はGit作業領域外の保護された場所に置く。
 
-`lisjong-learning score` には最初にモデル1行、以後は判断ごとに推論要求を送る。`DiscardPolicy(parent, model_bytes, expected_sha256, writer, reader)` に承認済みモデルのバイト列、別途固定したSHA-256、子プロセスのバイナリstdinとstdoutを渡す。digestの一致とRustの `READY1` を確認する。1本のストリームは直列で使用する。起動・時間上限・回収はホストが管理する。通信エラーやモデル・候補・選択の不一致があればその場で中止し、ストリームを再利用しない。
+`lisjong-learning score` には最初にモデル1行、以後は判断ごとに推論要求を送る。`DiscardPolicy(parent, model_bytes, expected_sha256, writer, reader)` に承認済みモデルのバイト列、別途固定したSHA-256、子プロセスのバイナリstdinとstdoutを渡す。digestの一致とRustの `READY1` を確認する。1本のストリームは直列で使用する。通信エラーやモデル・候補・選択の不一致があればその場で中止し、ストリームを再利用しない。ホストは [worker.py](../adapters/worker.py) の `WorkerPolicy(parent, model_bytes, expected_sha256, (worker_path,), timeout=秒)` で起動・応答期限・中止時のkillと回収を任せられる。digestと形式は起動前に検査し、親を含むどの例外でもprocessを止める。終了は `close()` またはwith文で行い、正常終了（status 0・余分な出力なし）を確認する。
 
 [Arenaのselector](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/src/lisjong_arena/lisjong_engine/policy_selector.py) は通常の `choose_action` を呼ぶ。記録時はホスト側で下記のように包み、同じ判断の `selected_action`、`analysis.route`、`analysis.logits` を取得する。記録用にモデルを再実行しない。委譲時のスコア列は空。
 
 ```python
 from lisjong.policy_contract import execute_policy_with_trace
+
 
 class Observed:
     def __init__(self, policy, sink):
@@ -53,4 +54,4 @@ class Observed:
 ## 合成テスト
 
 - `cargo test --locked` でRustの学習計算、専用形式の保存と読込、採点、拒否条件、Python側の合成例と同じバイト列による実プロセス応答を検査する。
-- `python -B -m unittest -v adapters.test_discard` は既存Arena環境（Python 3.14、[lisjong の契約](https://github.com/lisbun/lisjong/tree/c0bf758d30696296839d67bad9ad4b95b4385651/src/lisjong/policy_contract) と同版の `lisjong.action_vocabulary` がimport可能）で実行する。合成の応答とreplay通知を使用する。実際のRust子プロセスやRiichiEnvとの結合は別途確認する。
+- `python -B -m unittest -v adapters.test_discard adapters.test_process adapters.test_run` は既存Arena環境（Python 3.14、[lisjong の契約](https://github.com/lisbun/lisjong/tree/c0bf758d30696296839d67bad9ad4b95b4385651/src/lisjong/policy_contract) と同版の `lisjong.action_vocabulary` がimport可能）で、`cargo build --locked` の後に実行する。`test_discard` は合成の応答とreplay通知、`test_process` と `test_run` は実際のRust子プロセスを使う（[検証範囲](initial-run.md#1-構成と検証範囲)）。RiichiEnvとの結合は未確認。
