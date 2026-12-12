@@ -8,6 +8,7 @@
 | --- | --- |
 | [worker.py](../adapters/worker.py) | Rust workerの起動・応答期限・異常時のkill・回収。`WorkerPolicy` は採点processを1判断ずつ直列に使い、親やホストの例外を含むどの失敗でもprocessを止めて再利用しない。`fit_model` は専用の一時ディレクトリで学習し、正常終了後だけ指定先へ新規作成する（上書きしない） |
 | [run.py](../adapters/run.py) | 初回学習の固定計画、対局manifestの検査、対局単位の分割、1 pass学習、TRAIN / VALIDATIONの評価、資源・来歴の記録、`verify` による再現確認 |
+| [host.py](../adapters/host.py) | Arena向けの公開interface（`lisjong-learning-host-v1`）。`WorkerPolicy`・`DecisionSummary`・`WorkerError` だけを公開する。Arenaはこのmoduleだけを読む（§5） |
 | [synthetic.py](../adapters/synthetic.py) | 試験とrehearsal専用の合成10対局。手牌は対局IDから決定的に作る（乱数・対局seedなし）。各席にモデル対象の打牌、強制手、リーチ後、鳴き後の打牌を含む |
 
 Python 3.14、[Arenaのpin](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/pyproject.toml) と同じ lisjong `c0bf758` の `lisjong.policy_contract`・`lisjong.action_vocabulary` がimportできる環境で、リポジトリ直下から実行する。`run.py` と資源制限はLinux（WSLを含む）専用。
@@ -72,29 +73,46 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 
 対応完了後の残作業は、Arena環境で動く約30行のホストスクリプトだけ: 承認済みmanifestを読み、各対局の生データを `source_ref` から読んで `require_content` でhashを照合し、提供形式に応じてMJAI eventsへ変換して `materialize_game` を呼ぶ `replay(game, observe)` を作り、`run()` に渡す。Arena・RiichiEnv・lisjongのrevisionはmanifestに記録する。提供形式とイベント変換は取得条件の確認後に決める。
 
-## 5. 半荘完走の残作業
+## 5. 半荘接続（Arena #630）
 
-[run_policy_hanchan](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/src/lisjong_arena/lisjong_engine/hanchan.py) は4席のPolicyの `choose_action` を、[selector](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/src/lisjong_arena/lisjong_engine/policy_selector.py) 経由で `execute_policy` により検証して呼ぶ。`WorkerPolicy` はこの形を満たし、lisjong契約上ツモ牌は手牌に含まれる（`OwnHandState`）。Arena・engine・既存Policyは変更しない。残作業:
+接続方式は[Arena #630](https://github.com/lisbun/lisjong-arena/issues/630)で確定した（Arena側の文書は `docs/learning-discard-development.md`）。依存追加・package化はしない。
 
-1. **呼び出し側（Arena所有）**: 半荘ごと・席ごとに親Policyと `WorkerPolicy` を新規生成し（workerも半荘ごとに起動・回収）、`execute_policy_with_trace` で経路とlogitを記録する小さな開発用入口。Arenaから本リポジトリのadaptersを読む方法（固定commitのcheckoutをpathに置く、またはpackage化して依存に追加する）を決める。依存追加は個別承認。
-2. **識別**: workerバイナリ・モデルのSHA-256、本リポジトリ・lisjong・engine・Arenaのcommit、親Policyのidentity、lisjong native wheelを実行前に固定する。
-3. **engine入力の確認**: 最初の半荘で、engine由来の `DecisionContext` が赤五・手出し・ツモ切りを正しく区別し、未知の合法手・要求形式で停止することを確認する（現時点では静的確認のみ）。
-4. **seed**: [Arenaのseed台帳](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/docs/seed-registry.md) に従う開発用allocation。正式評価用seedを使わない。
+- Arenaは、operatorが指定した本リポジトリのclean checkoutをexact commitで束縛する（top-level、`HEAD` == commit、未追跡・変更なし、`git rev-parse HEAD:adapters` を記録）。
+- import するのは [host.py](../adapters/host.py) の1 moduleだけで、`INTERFACE_VERSION` と `SUMMARY_SCHEMA` を照合する。workerバイナリとモデルはSHA-256で束縛する。計画時と各半荘の開始時に同じidentityを要求する。
+- interfaceの版を上げる変更（公開名・引数・summaryの形や意味）は `INTERFACE_VERSION`・`SUMMARY_SCHEMA` を変え、Arena側の対応と同時に行う。
+
+`host.py` の契約:
+
+| 名前 | 意味 |
+| --- | --- |
+| `WorkerPolicy(parent, model, model_sha256, command, *, timeout, compare_parent)` | Rust workerを起動し、通常打牌をworkerへ、それ以外を親へ回すcontext manager。抜けるときworkerの正常終了を確かめ、例外時はkillして回収する。`usage` はclose後のCPU秒・peak RSS |
+| `compare_parent=True` | モデル経路でも同じ判断で親を1回呼び、その行動を `DiscardAnalysis.parent_action` に記録する（行動は変えない）。親は全判断でちょうど1回呼ばれる |
+| `DecisionSummary` | `execute_policy_with_trace` のtrace sink。判断数、モデル経路の判断数、親との比較数・不一致数（`InternalAction` の不一致。牌と手出し / ツモ切りの別を含む）、経路別件数を `document()`（`lisjong-learning-discard-decision-summary-v1`）で返す |
+
+Arenaの入口は半荘ごと・席ごとに親Policyと `WorkerPolicy` を新しく作り、AABBの6配置で走らせ、局単位record（#439）とは別fileにこのsummaryを保存する。Arenaはsummaryの形と件数（判断数 = Policy呼び出し数など）だけを検査し、意味を再計算しない。
+
+確認済み（合成モデル、Linux、試験用seed 20260824、開発・正式seedではない）: 実Rust worker・実親Policy・engineで半荘を完走（placement 0: 5局・約26秒、placement 5: 10局・約49秒）。A席の判断の48〜58%がモデル経路、そのうち52〜63%で親と不一致（合成モデルなので良し悪しの意味はない）。worker CPUは1半荘・1 workerあたり約5〜10 ms。判断時間の席平均はA・Bとも約35〜115 ms / 判断で、大半は親Policy。未回収の子processなし。局recordの保存・読込・局指標の集計まで通る（Arenaのopt-in試験）。
+
+残り: engine由来の判断で赤五・手出し / ツモ切りが別候補として届くことの個別確認（要求生成・応答・合法性検査は通っている）。seedはArenaの既使用の開発seed（472000〜472006、registry外）に限り、正式評価用seedを使わない。
 
 ## 6. 最小の開発比較案（実行は別承認）
 
-棋力の判断ではなく、半荘完走・判断経路・費用の確認と次の改善の判断に使う。
+棋力の判断ではなく、半荘完走・判断経路・費用の確認と次の改善の判断に使う。Arena #630の入口で実行する。
 
 | 項目 | 案 |
 | --- | --- |
-| 比較 | A = 学習モデル + 親Policy（`WorkerPolicy`）、B = 親Policy単体。engine `91af75e`・`RuleSet.default()` 上で、seedごとにArena engine AABBと同じ6配置（AABB、ABAB、ABBA、BAAB、BABA、BBAA） |
-| 親Policy | Heuristic Stable `placement-aware-speed-call`（`PlacementAwareSpeedCallPolicy`、Arena pinのlisjong `c0bf758`）。理由: 採用済みのHeuristic Stableで、学習しない鳴き・リーチ・和了・押し引きを任せられる。ML依存とartifactがなく、学習済み要素を含むL2aより追加効果を分けやすい。判断をまたぐ状態を持たない設計のため、同じ判断で親を別instanceで影として呼んでも対局に影響しない。採用時のrevisionとの同一性は主張しない |
-| 規模 | 段階0: 1半荘で完走と記録を確認。段階1: 3 seed block = 18半荘。結果を見て規模・条件を変えない |
-| 記録 | 完走数と停止理由、合法性（`execute_policy` の検証失敗0件が前提、1件でも停止）、モデル適用率（A席の全判断に対するモデル経路の割合と経路別件数）、親との打牌不一致率（モデル経路で親を影として呼び、牌・手出し/ツモ切りの別に比較）、推論費用（モデル経路の1判断の所要時間の中央値・95%点・最大、worker CPU時間・peak RSS、半荘あたりwall、親の判断時間との比較）、最終点・平均順位のA−B差（seed blockを単位とし区間は参考値）、Arena #439 に従う局単位の和了率・放銃率・平均和了打点・平均放銃失点 |
-| 停止 | 例外・期限超過・不正応答・違法手・資源上限で全体を停止し、失敗半荘を除外した集計や追加seedによる救済をしない |
+| 比較 | A = 学習モデル + 親Policy（`WorkerPolicy`、`compare_parent=True`）、B = 親Policy単体。engine `91af75e`・`RuleSet.default()` 上で、seedごとにArena engine AABBと同じ6配置（AABB、ABAB、ABBA、BAAB、BABA、BBAA） |
+| 親Policy | Heuristic Stable `placement-aware-speed-call`（`PlacementAwareSpeedCallPolicy`、Arena pinのlisjong `c0bf758`）。理由: 採用済みのHeuristic Stableで、学習しない鳴き・リーチ・和了・押し引きを任せられる。ML依存とartifactがなく、学習済み要素を含むL2aより追加効果を分けやすい。判断をまたぐ状態を持たない設計で、親は全判断で1回だけ呼ばれる。採用時のrevisionとの同一性は主張しない |
+| 規模 | 段階0（R0）: 合成モデル、1 seed block = 6半荘で、完走と記録 → 保存 → verify → 集計の経路を確認する（#439の既知development入力での確認。差・率を解釈しない）。段階1: 初回学習のモデルで3 seed block = 18半荘。結果を見て規模・条件を変えない |
+| 記録 | 完走数と停止理由、合法性（`execute_policy` の検証失敗0件が前提、1件でも停止）、モデル適用率と経路別件数、親との不一致数・率、費用（席ごとの判断時間の合計・最大（Aは親の比較呼び出しを含む）、worker CPU時間・peak RSS、半荘のwall・peak RSS）、seed blockごとの最終点のA−B差と役割別の平均順位、Arena #439 に従う局単位の和了率・放銃率・平均和了打点・平均放銃失点 |
+| 停止 | 例外・期限超過・不正応答・違法手・資源上限・identityの不一致で全体を停止し、何も公開しない。失敗半荘を除外した集計や追加seed・入替による救済をしない |
+
+モデル経路の1判断ごとの所要時間分布（中央値・95%点）は記録しない。合成モデルでworker CPUが1半荘・1 workerあたり約5〜10 msと小さく、Aの判断時間は親の呼び出しが大半を占めるため。必要になればLearning側でworker往復の時間を記録する版を作る。
 
 正式な棋力判断は、別途事前固定した独立正式評価で行う。
 
 ## 7. 未確認事項
 
-実ログの提供・形式・帰属表示の実物、0.4.12での再構築成功率、実データの教師行数と分布、engine上の完走、推論費用の実測、Windows・macOSでの実行（現在の検証はLinux）。Python試験はlisjongのpinを要するためCIでは実行せず、PRに手元の結果を記録する。
+実ログの提供・形式・帰属表示の実物、0.4.12での再構築成功率、実データの教師行数と分布、学習モデルでのengine上の完走と推論費用、開発seedでの実行、Windows・macOSでの実行（現在の検証はLinux）。
+
+Python試験はCIで実行しない。lisjongはPython 3.13以上（`typing.TypeIs`）を要し、runnerの標準Python（3.12）では動かない。CIへ入れるには、Python 3.14の導入（`actions/setup-python` の固定）と、lisjong `c0bf758` のsourceを作業treeの外に取得してimport pathへ置く手順が要る。workflowの変更とaction・外部取得の固定の確認を伴うため別作業とし、それまではPRに手元の結果（Python 3.14と3.13）を記録する。
