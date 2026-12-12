@@ -22,7 +22,7 @@ from lisjong.policy_contract import (
     execute_policy_with_trace,
 )
 
-from adapters import synthetic
+from adapters import host, synthetic
 from adapters.discard_policy import Route, _route
 from adapters.games import prepare_games
 from adapters.test_discard import MODEL, context
@@ -176,6 +176,35 @@ class RealWorkerTests(unittest.TestCase):
             choice.analysis.logits,
             ((plain, 2), (drawn, 22), (nine, 0), (east, 0), (red, 12)),
         )
+
+    def test_host_interface_compares_with_the_parent_and_reports_usage(self):
+        self.assertEqual(host.INTERFACE_VERSION, "lisjong-learning-host-v1")
+        d = context()
+        red, nine, east, plain, drawn = d.legal_actions
+        parent, summary = Parent(), host.DecisionSummary()
+        with host.WorkerPolicy(
+            parent,
+            MODEL,
+            sha256(MODEL).hexdigest(),
+            WORKER,
+            timeout=5,
+            compare_parent=True,
+        ) as policy:
+            self.assertIs(execute_policy_with_trace(policy, d, summary), drawn)
+            forced = replace(d, legal_actions=(red,))
+            self.assertIs(execute_policy_with_trace(policy, forced, summary), red)
+            self.assertIsNone(policy.usage)
+        self.assertEqual(policy.process.returncode, 0)
+        self.assertEqual(parent.calls, 2)
+        document = summary.document()
+        self.assertEqual(document["schema"], host.SUMMARY_SCHEMA)
+        self.assertEqual(
+            [document[k] for k in ("decisions", "model_decisions", "parent_compared")],
+            [2, 1, 1],
+        )
+        self.assertEqual(document["parent_disagreements"], 1)  # parent took red
+        self.assertEqual(set(policy.usage), {"cpu_seconds", "peak_rss_bytes"})
+        assert_no_children(self)
 
     def test_request_depends_only_on_own_hand_draw_and_legal_actions(self):
         hand = [
