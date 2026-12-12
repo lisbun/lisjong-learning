@@ -99,7 +99,7 @@ Python環境は本リポジトリでは作らず、ArenaのvenvでArenaのpinと
 
 | 名前 | 意味 |
 | --- | --- |
-| `WorkerPolicy(parent, model, model_sha256, command, *, timeout, compare_parent)` | Rust workerを起動し、通常打牌をworkerへ、それ以外を親へ回すcontext manager。抜けるときworkerの正常終了を確かめ、例外時はkillして回収する。`usage` はclose後のCPU秒・peak RSS（`os.wait4` の `ru_maxrss`。Linuxではexec前の起動元processのRSSの最大値が残るので、worker自身のpeakではなく上限値。R0では起動元の半荘processのpeakと同程度の46〜243 MiB） |
+| `WorkerPolicy(parent, model, model_sha256, command, *, timeout, compare_parent)` | Rust workerを起動し、通常打牌をworkerへ、それ以外を親へ回すcontext manager。抜けるときworkerの正常終了を確かめ、例外時はkillして回収する。`usage` はclose後のCPU秒・peak RSS（`os.wait4` の `ru_maxrss`。Linuxではexec前の起動元processのRSSの最大値が残るので、worker自身のpeakではなく上限値。R0の46〜243 MiBは、各workerを起動した時点までの起動元processのpeakと一致した） |
 | `compare_parent=True` | モデル経路でも同じ判断で親を1回呼び、その行動を `DiscardAnalysis.parent_action` に記録する（行動は変えない）。親は全判断でちょうど1回呼ばれる |
 | `DecisionSummary` | `execute_policy_with_trace` のtrace sink。判断数、モデル経路の判断数、親との比較数・不一致数（`InternalAction` の不一致。牌と手出し / ツモ切りの別を含む）、経路別件数を `document()`（`lisjong-learning-discard-decision-summary-v1`）で返す |
 
