@@ -24,8 +24,8 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 
 - 合成10対局から作った教師行で実Rustの `fit` を実行し、保存・再読込・SHA-256照合・合法候補の採点と選択・候補別logitと判断経路の記録が一致する。同じ行から同じbyte列のモデルができ、2回の独立した読込で同じ選択とlogitになる。
 - 強制手・リーチ後・ツモ牌なしは親Policyへ委譲し、workerへ何も送らない。workerへ送るのはモデル1行と `D1` 要求だけで、要求は自席の手牌・ツモ牌・合法打牌にだけ依存する（他家の点数・場況・ドラ表示を変えても同じbyte列）。
-- digest・形式の不一致はprocess起動前に拒否する。教師付き行・不正・過大な要求を受けた実workerは異常終了し、ホストは停止する。workerの強制終了、不正応答（候補・選択・非有限値）、応答期限超過、過大行、要求外の出力、異常終了、入力終了後の残留・遅延終了は、親へ代替せずに停止し、processを回収する（POSIXでは未回収の子processがないことも確認）。
-- `fit` の期限超過・CPU上限・メモリ上限で子processを止め、出力を残さない。
+- digest・形式の不一致はprocess起動前に拒否する。教師付き行・不正・過大な要求を受けた実workerは異常終了し、ホストは停止する。workerの強制終了、不正応答（候補・選択・非有限値）、応答期限超過、過大行、異常終了、入力終了後の残留・遅延終了は、親へ代替せずに停止し、processを回収する（Linuxでは未回収の子processがないことも確認）。要求外の出力は次の送信時または終了時に検出して停止する。応答に要求IDがないため、検出より前の1判断が遅れて届いた行を答えとして受け取り得る（実workerは要求ごとに1行だけ返すので発生しない。必要になれば応答に要求番号を加える版を作る）。
+- `fit` の期限超過・CPU上限・メモリ上限で子processを止め、出力を残さない。試験は停止理由（期限、SIGKILL、MemoryError）まで確認し、上限がなければ同じ子processが有効なモデルを書いて成功する構成にしている。
 
 ## 2. 初回実データ学習の計画（承認待ち）
 
@@ -34,16 +34,16 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 | 項目 | 固定値 |
 | --- | --- |
 | 対象 | [#86](https://github.com/lisbun/lisjong-project/issues/86) の新条件（CC BY 4.0）RiichiLabログで、2026-12-13 00:00 UTC以降に終了した四麻・赤あり半荘（`4p-red-half`）。旧ログ・既存の独立評価データと混ぜない |
-| 件数・分割 | ちょうど10対局。`discard-split-v1`（対局IDのSHA-256順）の先頭2対局をVALIDATION、残り8対局をTRAIN。全席・全局・派生行は元の対局と同じ側 |
+| 件数・分割 | ちょうど10対局（#1の「最大10対局」を、不足時に実行しない形へ厳格化）。`discard-split-v1`（対局IDのSHA-256順）の先頭2対局をVALIDATION、残り8対局をTRAIN。全席・全局・派生行は元の対局と同じ側 |
 | 教師 | 全4席の、Arenaの再構築で合法手と一意に一致した実打のうち、自席ツモあり・リーチ前・全合法手が打牌で2候補以上の通常打牌。強制手は数えるが教師にしない。未解決行は理由別件数を記録し、推測で補わない |
 | 学習 | ゼロ初期化から TRAIN を1 pass（分割順、対局内は観測順）、学習率0.05 |
-| 記録 | TRAIN / VALIDATION別の教師行数・平均交差エントロピー（nats）・模倣一致率・全候補同点時の参照loss。段階別のwall time・CPU時間（ホスト・子process）、peak RSS（ホスト、子processの最大値）、開始時の空き容量、実行ディレクトリの容量 |
-| 上限 | 全体wall 30分、教師行は各分割2万行以下、`fit` はwall 60秒・CPU 60秒・address space 1 GiB、採点の1応答5秒、ホストpeak RSS 4 GiB、開始時の空き容量1 GiB以上、実行ディレクトリ64 MiB以下 |
+| 記録 | TRAIN / VALIDATION別の教師行数・平均交差エントロピー（nats）・模倣一致率・全候補同点時の参照loss。段階別のwall time・CPU時間（ホスト・回収済み子process）、ホストのpeak RSS、`fit` と採点のworkerそれぞれのCPU時間・peak RSS（exec前のfork元ホストの像を含む上限値）、回収済み子process全体（git・rustcを含む）の最大RSS、開始時の空き容量、実行ディレクトリの容量 |
+| 上限 | 全体wall 30分、教師行は各分割2万行以下、`fit` はwall 60秒・CPU 60秒・address space 1 GiB、採点の1応答5秒、ホストpeak RSS 4 GiB、開始時の空き容量1 GiB以上、実行ディレクトリ64 MiB以下。全体wallとホストRSSは対局・行・段階の区切りで検査するため、1回のreplay中は止められない。外側の上限（例: `systemd-run --user --scope -p MemoryMax=4G -p RuntimeMaxSec=1800` または `timeout 1800`）の下で実行する |
 | AWS・課金 | なし |
 
-**停止条件**（停止したrunは再開しない。追加取得・入替・再分割・条件変更で補わない）: 件数が10でない、manifestの未知項目・重複・型や版の不一致、新条件前の終了時刻、対局ID・内容hashの重複、内容hashと取得物の不一致、replayの失敗・unsupported・観測と確定行の不一致、空の分割、教師行の上限超過、workerの異常・期限超過・不正応答、上記の資源上限超過、未commitの変更（実データrunでは必須）。停止時も `run.json` に状態・理由・それまでの資源を残す。
+**停止条件**（停止したrunは再開しない。追加取得・入替・再分割・条件変更で補わない）: 件数が10でない、manifestの未知項目・重複・型や版の不一致、新条件前の終了時刻、対局ID・内容hashの重複、内容hashと取得物の不一致、replayの失敗・unsupported・観測と確定行の不一致、空の分割、教師行の上限超過、workerの異常・期限超過・不正応答、上記の資源上限超過、未commitの変更、固定値と異なる計画（実データrunでは不可）。入力・出力先・空き容量・作業treeの事前検査で拒否した場合は何も作らず、例外を記録とする。実行ディレクトリの作成後は、どの例外でも `run.json` に `stopped`・理由・それまでの資源を残す（中断のみ `interrupted`）。
 
-**来歴とmanifest**: 取得担当のホストが `lisjong-learning-game-manifest-v1` を作る。`data_kind`（`riichilab` / `synthetic`）、`source`（提供元・URL・ライセンスとそのURL・帰属表示・変更内容）、`replay`（RiichiEnv版、Arena・lisjongのcommit）、各対局の `game_id`、元データの `content_sha256`、`ended_at` / `acquired_at`（UTC）、`source_ref`、`game_mode`、全席の `teachers`（席とbot IDの対応）を持つ。未知の項目・値は拒否する。帰属表示は #86 の例に実際の変更内容を補って記載する。bot IDは教師選別にだけ使い、推論には渡さない。
+**来歴とmanifest**: 取得担当のホストが `lisjong-learning-game-manifest-v1` を作る。`data_kind`（`riichilab` / `synthetic`）、`source`（提供元・URL・ライセンスとそのURL・帰属表示・変更内容）、`replay`（RiichiEnv版、Arena・lisjongのcommit）、各対局の `game_id`、元データの `content_sha256`、`ended_at` / `acquired_at`（UTC）、`source_ref`、`game_mode`、全席の `teachers`（席とbot IDの対応）を持つ。未知の項目・値、取得時刻が終了時刻より前または未来のものは拒否する。`synthetic` は組込みの合成fixtureと完全に一致する場合だけ受け付ける。帰属表示は #86 の例に実際の変更内容を補って記載する。bot IDは教師選別にだけ使い、推論には渡さない。
 
 **保存と再現**: 実行ディレクトリはGit作業領域の外に新規作成し（既存なら拒否）、`manifest.json`・`train.rows`・`validation.rows`・`model.txt`・`run.json` を置く。`run.json` には計画・manifest・各ファイル・workerバイナリ・adapters各ファイル・lisjong契約ツリーのSHA-256、commitとclean状態、rustc・Python・platform・libcを記録する。`verify` は記録済みのファイルとworkerのdigestを照合し、別の一時ディレクトリで再学習したモデルのbyte一致と評価値の完全一致を確認する。浮動小数点の `exp` はplatformのlibmに依存するため、byte一致の再現は同じバイナリ・同じ環境に限る。生ログ・教師行・モデル・実行結果はcommit・公開・添付しない（公開は別判断）。
 
@@ -51,22 +51,22 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 
 1. clean・merged mainのcommitで `cargo build --release --locked`。
 2. 承認された方法で対象ログを取得し、Git外に保存してmanifestを作る。
-3. ホストスクリプト（§4）で `run(manifest, replay, out, (worker,))` を1回実行する。
+3. 外側の上限の下で、ホストスクリプト（§4）から `run(manifest, replay, out, (worker,))` を1回実行する。
 4. `python -B -m adapters.run verify` で再現を確認する。
 5. #1 に計画digest・各digest・指標・資源・停止の有無を記録する。データ本体は載せない。模倣一致率は棋力の証拠にしない。
 
 ## 3. 実行前に個別承認が必要な事項
 
-1. **取得**: #286 の切替の実施と対象ログの実際の提供、取得経路（公式一括配布の有無）・頻度・負荷・キャッシュ方針、10対局の選定規則（内容を見る前に固定する。例: 指定UTC日付の提供一覧順で最初の `4p-red-half` 10件）。失敗時に入れ替えない。
+1. **取得**: [RiichiEnv Discussion #286](https://github.com/smly/RiichiEnv/discussions/286) の切替の実施と対象ログの実際の提供、取得経路（公式一括配布の有無）・頻度・負荷・キャッシュ方針、10対局の選定規則（内容を見る前に固定する。例: 指定UTC日付の提供一覧順で最初の `4p-red-half` 10件）。失敗時に入れ替えない。
 2. **再構築**: RiichiEnv 0.4.12 に対応したArenaのrevision（§4）と、その版で再構築すること。
-3. **実行**: 上記の固定値・停止条件、実行環境（Linux / WSL のPython 3.14、Arena環境、AWSなし）、Git外の保存先。
+3. **実行**: 上記の固定値・停止条件（ちょうど10対局への厳格化を含む）、実行環境（Linux / WSL のPython 3.14、Arena環境、外側の上限、AWSなし）、Git外の保存先。
 4. **結果の扱い**: 成立性の確認に限り、強者模倣や棋力の結論に使わない。Learning Developmentの指定は別判断。
 
 ## 4. RiichiEnv 0.4.12 対応への依存と残作業
 
 0.4.12の互換性検証・対応（三家和の流局表現、槍槓・暗槓国士の応答、`game_uuid`、流局reason・actor、合法手target、連続槓のドラ順、`drawn_tile` の観測修正等）は別担当（Astra）の作業であり、ここでは重複して行わない。Learning側が必要とする接続条件は次のとおり。
 
-- 対応済みArenaの `materialize_game(events, game_id=, target_seats=, game_mode="4p-red-half", decision_observer=)` が、現在の [Arenaの確認版](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/src/lisjong_arena/riichilab_source_pilot/materialization.py#L1197) と同じ意味の `GameMaterialization`（`supported`・`unsupported_reason`・`rows`・`forced_rows`・`unresolved_reasons`）と、強制手を含む全教師席判断の `MaterializationDecisionObservation`（`game_id`・`actor_seat`・`bot_id`・`decision_kind`・`decision`・`teacher_action`・`legal_action_count`・`is_riichi_declared`）を確定行と同じ順で返すこと。名前・意味が変わる場合は [games.py](../adapters/games.py) の照合を更新してから実行する。
+- 対応済みArenaの `materialize_game(events, game_id=, target_seats=, game_mode="4p-red-half", decision_observer=)` が、現在の [Arenaの確認版](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/src/lisjong_arena/riichilab_source_pilot/materialization.py#L1197) と同じ意味の `GameMaterialization`（`supported`・`unsupported_reason`・`rows`・`forced_rows`・`unresolved_reasons`）と、未解決を除き強制手を含む全教師席判断の `MaterializationDecisionObservation`（`game_id`・`actor_seat`・`bot_id`・`decision_kind`・`decision`・`teacher_action`・`legal_action_count`・`is_riichi_declared`）を確定行と同じ順で返すこと。名前・意味が変わる場合は [games.py](../adapters/games.py) の照合を更新してから実行する。
 - `decision` はplayer-safeな `DecisionContext` で、`teacher_action` はその合法手と一意に一致すること。0.4.12で扱えない対局はunsupportedとして全体を拒否すること（推測で補わない）。
 - 対局IDは `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` に収まること（`game_uuid` を想定。異なる形式なら検査を見直してから実行）。
 
@@ -97,4 +97,4 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 
 ## 7. 未確認事項
 
-実ログの提供・形式・帰属表示の実物、0.4.12での再構築成功率、実データの教師行数と分布、engine上の完走、推論費用の実測、Windowsでの実行（現在の検証はLinux）。
+実ログの提供・形式・帰属表示の実物、0.4.12での再構築成功率、実データの教師行数と分布、engine上の完走、推論費用の実測、Windows・macOSでの実行（現在の検証はLinux）。Python試験はlisjongのpinを要するためCIでは実行せず、PRに手元の結果を記録する。

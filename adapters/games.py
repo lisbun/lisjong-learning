@@ -121,6 +121,15 @@ def _collect(game: Game, replay: Callable, split: str) -> tuple[list, Summary]:
     return rows, summary
 
 
+def split_order(games: Sequence[Game]) -> list[Game]:
+    """`discard-split-v1`: the first games in this order are validation."""
+
+    def key(g):
+        return sha256(b"discard-split-v1\0" + g.game_id.encode("utf-8")).digest()
+
+    return sorted(games, key=key)
+
+
 def prepare_games(
     games: Sequence[Game], validation_count: int, replay: Callable
 ) -> Partition:
@@ -143,10 +152,7 @@ def prepare_games(
         ids.add(g.game_id)
         hashes.add(g.content_sha256)
 
-    def key(g):
-        return sha256(b"discard-split-v1\0" + g.game_id.encode("utf-8")).digest()
-
-    ordered = sorted(games, key=key)
+    ordered = split_order(games)
     validation, train, summaries = [], [], []
     for i, game in enumerate(ordered):
         split = "validation" if i < validation_count else "train"

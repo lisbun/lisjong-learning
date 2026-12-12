@@ -46,6 +46,8 @@ if sys.argv[2] == "fit":
         pass
     if mode == "alloc":
         b = bytearray(1 << 30)
+    # Reached only if no limit stopped the child: a valid model, so fit would succeed.
+    open(sys.argv[3], "w").write("discard-linear-v1 0 0 0 0 0 0 0 0\n")
     sys.exit(0)
 inp.readline()
 if mode == "no_ready":
@@ -334,16 +336,24 @@ class FaultTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "model")
             cases = (
-                ("hang", dict(timeout=0.5)),
-                ("spin", dict(timeout=20, cpu_seconds=1)),
-                ("alloc", dict(timeout=20, memory_bytes=256 << 20)),
+                ("hang", {"timeout": 0.5}, "deadline"),
+                ("spin", {"timeout": 20, "cpu_seconds": 1}, "status -9"),
+                ("alloc", {"timeout": 20, "memory_bytes": 256 << 20}, "MemoryError"),
             )
-            for mode, limits in cases:
+            for mode, limits, cause in cases:
                 with self.subTest(mode=mode):
-                    with self.assertRaises(WorkerError):
+                    started = time.monotonic()
+                    with self.assertRaisesRegex(WorkerError, cause):
                         fit_model(fake(mode), row, path, **limits)
+                    self.assertLess(time.monotonic() - started, 10)
                     self.assertEqual(list(Path(tmp).iterdir()), [])
                     assert_no_children(self)
+            usage = {}  # without limits the same child succeeds; its own usage is kept
+            self.assertTrue(
+                fit_model(fake("alloc"), row, path, timeout=20, usage=usage)
+            )
+            self.assertGreater(usage["peak_rss_bytes"], 1 << 30)
+            self.assertGreater(usage["cpu_seconds"], 0)
 
 
 if __name__ == "__main__":

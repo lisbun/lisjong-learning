@@ -1,10 +1,13 @@
 """The initial-run script on synthetic games with the real worker. No real data or matches."""
 
 import json
+import os
 import shutil
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 from adapters import synthetic
@@ -47,6 +50,9 @@ def riichilab() -> dict:
             "lisjong_revision": "b" * 40,
         },
     )
+
+
+NOW = datetime(2026, 12, 14, tzinfo=UTC)  # tests do not depend on the wall clock
 
 
 def encode(m: dict) -> bytes:
@@ -94,6 +100,10 @@ class RehearsalTests(unittest.TestCase):
         for stage in record["resources"]["stages"].values():
             self.assertTrue(all(v >= 0 for v in stage.values()))
         self.assertGreater(record["resources"]["host_peak_rss_bytes"], 0)
+        for stage in ("fit", "evaluate"):
+            worker = record["resources"]["worker"][stage]
+            self.assertGreater(worker["peak_rss_bytes"], 0)
+            self.assertGreaterEqual(worker["cpu_seconds"], 0)
         self.assertGreater(record["resources"]["run_dir_bytes"], 0)
         self.assertEqual(record["plan"]["fields"]["games"], 10)
         self.assertEqual(len(record["code"]["worker_sha256"]), 64)
@@ -111,8 +121,14 @@ class RehearsalTests(unittest.TestCase):
             (copy / name).write_bytes(data)
             with self.assertRaises(ValueError):
                 verify(copy, WORKER)
-        import sys
-
+        copy = self.dir / "tampered-split"
+        shutil.copytree(out, copy)
+        tampered = json.loads((copy / "run.json").read_bytes())
+        first, second = tampered["games"][1:3]  # one validation, one train game
+        first["split"], second["split"] = second["split"], first["split"]
+        (copy / "run.json").write_text(json.dumps(tampered))
+        with self.assertRaises(ValueError):
+            verify(copy, WORKER)
         with self.assertRaises(ValueError):
             verify(out, (sys.executable,))
 
@@ -139,16 +155,30 @@ class RehearsalTests(unittest.TestCase):
                     require_clean=False,
                 )
         self.assertFalse((ROOT / "runs-must-not-be-here").exists())
-        out = self.dir / "real"
-        with self.assertRaises(ValueError):  # real data never runs from a dirty tree
+        os.symlink(ROOT / "docs", self.dir / "link")
+        with self.assertRaises(ValueError):  # resolved before the Git check
             run(
-                encode(riichilab()),
+                synthetic_manifest(),
                 synthetic.replay,
-                out,
+                self.dir / "link" / "run",
                 WORKER,
                 require_clean=False,
             )
-        self.assertFalse(out.exists())
+        self.assertFalse((ROOT / "docs" / "run").exists())
+        out = self.dir / "real"
+        # Real data never runs from a dirty tree or under another plan.
+        for plan, clean in ((PLAN, False), (replace(PLAN, fit_cpu_seconds=600), True)):
+            with self.assertRaisesRegex(ValueError, "fixed plan and a clean"):
+                run(
+                    encode(riichilab()),
+                    synthetic.replay,
+                    out,
+                    WORKER,
+                    plan=plan,
+                    require_clean=clean,
+                    now=NOW,
+                )
+            self.assertFalse(out.exists())
 
     def test_stops_are_recorded_and_final(self):
         out = self.dir / "limit"
@@ -184,6 +214,21 @@ class RehearsalTests(unittest.TestCase):
             sorted(p.name for p in out.iterdir()), ["manifest.json", "run.json"]
         )
 
+        class SourceError(Exception):  # e.g. a host-side replay error type
+            pass
+
+        def failing(game, observe):
+            raise SourceError("replay failed")
+
+        out = self.dir / "any-error"
+        with self.assertRaises(SourceError):
+            run(synthetic_manifest(), failing, out, WORKER, require_clean=False)
+        record = json.loads((out / "run.json").read_bytes())
+        self.assertEqual(
+            (record["status"], record["stop_reason"]),
+            ("stopped", "SourceError: replay failed"),
+        )
+
         for plan in (
             replace(PLAN, max_run_seconds=0),
             replace(PLAN, max_host_rss_bytes=1),
@@ -203,7 +248,9 @@ class RehearsalTests(unittest.TestCase):
 
 class ManifestTests(unittest.TestCase):
     def test_valid_riichilab_manifest_and_content_check(self):
-        kind, games = load_manifest(encode(riichilab()))
+        kind, games = load_manifest(encode(riichilab()), now=NOW)
+        with self.assertRaises(ValueError):  # acquired after "now": not yet possible
+            load_manifest(encode(riichilab()), now=datetime(2026, 12, 12, tzinfo=UTC))
         self.assertEqual((kind, len(games)), ("riichilab", 10))
         self.assertEqual({len(g.teachers) for g in games}, {4})
         game = games[0]
@@ -247,16 +294,20 @@ class ManifestTests(unittest.TestCase):
             game(teachers=[[0, True], [1, 2], [2, 3], [3, 4]]),
             game(teachers=[[0, -1], [1, 2], [2, 3], [3, 4]]),
             game(note="x"),
+            game(acquired_at="2099-01-01T00:00:00Z"),
         ]
+        relabeled = manifest()
+        relabeled["games"][0]["game_id"] = "real-looking-id"
+        cases.append(relabeled)
         for m in cases:
             with self.subTest(m=json.dumps(m)[:80]), self.assertRaises(ValueError):
-                load_manifest(encode(m))
+                load_manifest(encode(m), now=NOW)
         with self.assertRaises(ValueError):
             load_manifest(b'{"schema": 1, "schema": 2}')
         short = riichilab()
         short["games"].pop()
         with self.assertRaises(Stop):  # never topped up
-            load_manifest(encode(short))
+            load_manifest(encode(short), now=NOW)
         self.assertEqual(NEW_LICENSE_CUTOFF, "2026-12-13T00:00:00Z")
 
 

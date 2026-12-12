@@ -28,7 +28,7 @@ from lisjong.policy_contract import Seat
 
 from . import synthetic
 from .discard_policy import parse_scores
-from .games import Game, prepare_games
+from .games import Game, prepare_games, split_order
 from .worker import ScoreProcess, WorkerError, fit_model
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +40,10 @@ RIICHILAB_SOURCE = {
     "url": "https://riichi.dev/",
     "license": "CC-BY-4.0",
     "license_url": "https://creativecommons.org/licenses/by/4.0/",
+}
+_SYNTHETIC_SOURCE = {
+    **dict.fromkeys((*RIICHILAB_SOURCE, "attribution", "changes"), "none"),
+    "provider": "synthetic-fixture",
 }
 FILES = ("manifest.json", "train.rows", "validation.rows", "model.txt")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
@@ -121,8 +125,11 @@ def _time(value) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
-def load_manifest(data: bytes, plan: Plan = PLAN) -> tuple[str, tuple[Game, ...]]:
+def load_manifest(
+    data: bytes, plan: Plan = PLAN, *, now: datetime | None = None
+) -> tuple[str, tuple[Game, ...]]:
     """Validate the host's game manifest. Unknown fields, kinds or versions fail closed."""
+    now = now or datetime.now(UTC)
     if len(data) > 1 << 20:
         raise ValueError("manifest too large")
     m = _exact(
@@ -151,7 +158,7 @@ def load_manifest(data: bytes, plan: Plan = PLAN) -> tuple[str, tuple[Game, ...]
         ):
             raise ValueError("replay revisions must be full commit IDs")
     elif kind == "synthetic":
-        if source["provider"] != "synthetic-fixture" or replay["riichienv"] != "none":
+        if source != _SYNTHETIC_SOURCE or set(replay.values()) != {"none"}:
             raise ValueError("synthetic manifests name no real source or replay")
     else:
         raise ValueError("unknown data kind")
@@ -180,8 +187,8 @@ def load_manifest(data: bytes, plan: Plan = PLAN) -> tuple[str, tuple[Game, ...]
         ):
             raise ValueError("content digest must be lowercase SHA-256 hex")
         ended, acquired = _time(e["ended_at"]), _time(e["acquired_at"])
-        if kind == "riichilab" and not cutoff <= ended <= acquired:
-            raise ValueError("game ended before the new license or after acquisition")
+        if kind == "riichilab" and not cutoff <= ended <= acquired <= now:
+            raise ValueError("game end and acquisition times are out of order")
         _text(e["source_ref"])
         if e["game_mode"] != plan.game_mode:
             raise ValueError("game mode differs from the plan")
@@ -206,7 +213,10 @@ def load_manifest(data: bytes, plan: Plan = PLAN) -> tuple[str, tuple[Game, ...]
                 tuple((Seat(s), bot) for s, bot in sorted(teachers)),
             )
         )
-    return kind, tuple(games)
+    games = tuple(games)
+    if kind == "synthetic" and games != synthetic.games(plan.games):
+        raise ValueError("the synthetic label is only for the built-in fixture")
+    return kind, games
 
 
 def require_content(game: Game, raw: bytes) -> bytes:
@@ -229,6 +239,7 @@ class _Meter:
         self.plan = plan
         self.deadline = time.monotonic() + plan.max_run_seconds
         self.stages = {}
+        self.worker = {}  # each worker process's own CPU seconds and peak RSS
 
     def check(self) -> None:
         if time.monotonic() > self.deadline:
@@ -260,10 +271,11 @@ class _Meter:
             "host_peak_rss_bytes": _rss(
                 resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             ),
-            # Largest reaped child of this host process so far: an upper bound per stage.
-            "child_peak_rss_bytes": _rss(
+            # Largest of every reaped child (git, rustc and workers): not the worker alone.
+            "reaped_children_peak_rss_bytes": _rss(
                 resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
             ),
+            "worker": self.worker,
             "run_dir_bytes": sum(p.stat().st_size for p in out.iterdir()),
         }
 
@@ -325,11 +337,12 @@ def split_row(row: bytes) -> tuple[int, bytes, list[int]]:
 
 
 def evaluate(
-    worker, model: bytes, splits: dict, plan: Plan, check=lambda: None
+    worker, model: bytes, splits: dict, plan: Plan, check=lambda: None, usage=None
 ) -> dict:
     """Score each row once through the real worker. Labels stay on the host."""
     metrics = {}
-    with ScoreProcess(worker, timeout=plan.score_timeout_seconds) as proc:
+    proc = ScoreProcess(worker, timeout=plan.score_timeout_seconds)
+    with proc:
         proc.write(model)
         proc.flush()
         if proc.readline(16) != b"READY1\n":
@@ -356,6 +369,8 @@ def evaluate(
                 "accuracy": hits / n,  # imitation agreement; not strength
                 "uniform_loss": math.fsum(uniform) / n,  # reference: equal logits
             }
+    if usage is not None:
+        usage.update(proc.usage or {})
     return metrics
 
 
@@ -367,14 +382,15 @@ def run(
     *,
     plan: Plan = PLAN,
     require_clean: bool = True,
+    now: datetime | None = None,
 ) -> dict:
     """Execute the fixed plan once into a new directory. Any stop is final for this run."""
     if plan.epochs != 1:
         raise ValueError("the v1 worker trains exactly one pass")
-    kind, games = load_manifest(manifest, plan)
-    if kind != "synthetic" and not require_clean:
-        raise ValueError("real data runs require a clean, committed source tree")
-    out = Path(out).absolute()
+    kind, games = load_manifest(manifest, plan, now=now)
+    if kind != "synthetic" and (plan != PLAN or not require_clean):
+        raise ValueError("real data runs use the fixed plan and a clean source tree")
+    out = Path(out).resolve()
     _check_output(out)
     free = shutil.disk_usage(out.parent).free
     if free < plan.min_free_disk_bytes:
@@ -423,6 +439,7 @@ def run(
         for name, rows in splits.items():
             _create(out / f"{name}.rows", b"".join(rows))
         with meter.stage("fit"):
+            meter.worker["fit"] = {}
             model = fit_model(
                 worker,
                 splits["train"],
@@ -430,13 +447,17 @@ def run(
                 timeout=plan.fit_timeout_seconds,
                 cpu_seconds=plan.fit_cpu_seconds,
                 memory_bytes=plan.fit_memory_bytes,
+                usage=meter.worker["fit"],
             )
         with meter.stage("evaluate"):
-            record["metrics"] = evaluate(worker, model, splits, plan, meter.check)
+            meter.worker["evaluate"] = {}
+            record["metrics"] = evaluate(
+                worker, model, splits, plan, meter.check, meter.worker["evaluate"]
+            )
         if sum(p.stat().st_size for p in out.iterdir()) > plan.max_run_bytes:
             raise Stop("run directory exceeds the disk limit")
         record["status"] = "completed"
-    except (Stop, WorkerError, ValueError, OSError) as error:
+    except Exception as error:  # any failure stops the run; only BaseException is left
         record["status"] = "stopped"
         record["stop_reason"] = f"{type(error).__name__}: {error}"
         raise
@@ -463,12 +484,22 @@ def verify(run_dir: Path, worker) -> dict:
     plan = Plan(**record["plan"]["fields"])
     if plan.digest() != record["plan"]["sha256"]:
         raise ValueError("plan digest mismatch")
+    if record["data_kind"] != "synthetic" and plan != PLAN:
+        raise ValueError("real data runs must use the fixed plan")
     for name in FILES:
         if _file_digest(run_dir / name) != record["files"][name]["sha256"]:
             raise ValueError(f"{name} differs from the record")
     if _file_digest(worker[0]) != record["code"]["worker_sha256"]:
         raise ValueError("worker binary differs from the recorded one")
-    load_manifest((run_dir / "manifest.json").read_bytes(), plan)
+    kind, games = load_manifest((run_dir / "manifest.json").read_bytes(), plan)
+    expected = [
+        (g.game_id, "validation" if i < plan.validation_games else "train")
+        for i, g in enumerate(split_order(games))
+    ]
+    if kind != record["data_kind"] or expected != [
+        (g["game_id"], g["split"]) for g in record["games"]
+    ]:
+        raise ValueError("data kind or game split differs from the manifest")
     splits = {
         name: (run_dir / f"{name}.rows").read_bytes().splitlines(keepends=True)
         for name in ("train", "validation")
@@ -479,6 +510,8 @@ def verify(run_dir: Path, worker) -> dict:
             splits["train"],
             Path(tmp, "model"),
             timeout=plan.fit_timeout_seconds,
+            cpu_seconds=plan.fit_cpu_seconds,
+            memory_bytes=plan.fit_memory_bytes,
         )
     if model != (run_dir / "model.txt").read_bytes():
         raise ValueError("refit model differs")
@@ -488,8 +521,7 @@ def verify(run_dir: Path, worker) -> dict:
 
 
 def synthetic_manifest(plan: Plan = PLAN) -> bytes:
-    source = dict.fromkeys((*RIICHILAB_SOURCE, "attribution", "changes"), "none")
-    source["provider"] = "synthetic-fixture"
+    source = _SYNTHETIC_SOURCE
     return json.dumps(
         {
             "schema": MANIFEST_SCHEMA,

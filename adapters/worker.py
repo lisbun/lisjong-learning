@@ -6,9 +6,12 @@ The subcommand and its arguments are appended here. No shell is used.
 
 import os
 import queue
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -31,6 +34,48 @@ def _stderr_tail(file) -> str:
     return file.read(512).decode("ascii", "replace").strip()
 
 
+def _kill(proc: subprocess.Popen) -> None:
+    # Popen.kill() polls first and would reap the child without its resource usage.
+    if proc.returncode is None:
+        if hasattr(os, "wait4"):
+            os.kill(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+
+
+def _reap(proc: subprocess.Popen, timeout: float | None = None):
+    """Wait for exit and set returncode. Return the child's own rusage (POSIX) or None."""
+    if proc.returncode is not None:
+        return None
+    if not hasattr(os, "wait4"):
+        proc.wait(timeout)
+        return None
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        pid, status, usage = os.wait4(proc.pid, 0 if deadline is None else os.WNOHANG)
+        if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            return usage
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        time.sleep(0.005)
+
+
+def usage_summary(usage) -> dict | None:
+    """CPU seconds and peak RSS bytes of one reaped worker process.
+
+    On Linux the peak includes the host image the child was forked from before exec,
+    so it is an upper bound on the worker's own memory.
+    """
+    if usage is None:
+        return None
+    scale = 1 if sys.platform == "darwin" else 1024
+    return {
+        "cpu_seconds": usage.ru_utime + usage.ru_stime,
+        "peak_rss_bytes": usage.ru_maxrss * scale,
+    }
+
+
 def _pump(stream, lines: queue.Queue) -> None:
     try:
         while True:
@@ -51,6 +96,7 @@ class ScoreProcess:
         self._timeout = timeout
         self._closed = False
         self.sent: list[bytes] | None = [] if record else None
+        self.usage: dict | None = None  # the worker's own CPU and peak RSS, after exit
         self._stderr = tempfile.TemporaryFile()
         try:
             self._proc = subprocess.Popen(
@@ -130,9 +176,8 @@ class ScoreProcess:
         if self._closed:
             return
         self._closed = True
-        if self._proc.poll() is None:
-            self._proc.kill()
-        self._proc.wait()
+        _kill(self._proc)
+        self.usage = usage_summary(_reap(self._proc))
         self._finish()
 
     def close(self) -> None:
@@ -144,7 +189,8 @@ class ScoreProcess:
         except OSError:
             pass
         try:
-            code = self._proc.wait(timeout=self._timeout)
+            self.usage = usage_summary(_reap(self._proc, self._timeout))
+            code = self._proc.returncode
         except subprocess.TimeoutExpired:
             self.abort()
             raise WorkerError("worker did not exit after end of input") from None
@@ -214,6 +260,14 @@ class WorkerPolicy:
         self.process.__exit__(kind, value, traceback)
 
 
+def _feed(stream, data: bytes) -> None:
+    try:
+        stream.write(data)
+        stream.close()
+    except (OSError, ValueError):
+        pass  # the child exited or was killed; its status decides
+
+
 def _limits_supported(cpu_seconds: int | None, memory_bytes: int | None) -> bool:
     if (cpu_seconds, memory_bytes) == (None, None):
         return False
@@ -243,8 +297,11 @@ def fit_model(
     timeout: float,
     cpu_seconds: int | None = None,
     memory_bytes: int | None = None,
+    usage: dict | None = None,
 ) -> bytes:
     """Run `fit` once on the exact rows and return the new model bytes.
+
+    If `usage` is a dict, it receives the worker's own CPU seconds and peak RSS.
 
     The child writes into a private directory; `path` appears only after a clean exit
     and is never replaced. CPU and address-space limits (Linux) are set on the child
@@ -270,18 +327,31 @@ def fit_model(
             stderr=stderr,
             env=_environment(),
         )
+        writer = threading.Thread(
+            target=_feed, args=(proc.stdin, b"".join(rows)), daemon=True
+        )
         try:
             if limited:
                 _apply_limits(proc.pid, cpu_seconds, memory_bytes)
-            proc.communicate(b"".join(rows), timeout=timeout)
+            writer.start()
+            spent = _reap(proc, timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            _kill(proc)
+            _reap(proc)
             raise WorkerError("fit exceeded its deadline") from None
         except BaseException:
-            proc.kill()
-            proc.wait()
+            _kill(proc)
+            _reap(proc)
             raise
+        finally:
+            if writer.ident is not None:
+                writer.join(timeout)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if usage is not None:
+            usage.update(usage_summary(spent) or {})
         if proc.returncode != 0:
             raise WorkerError(
                 f"fit exited with status {proc.returncode}: {_stderr_tail(stderr)}"

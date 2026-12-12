@@ -47,7 +47,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-Pythonアダプターの試験は、Python 3.14で既存Arenaと同版の `lisjong.policy_contract`・`lisjong.action_vocabulary` をimportできる環境（POSIX）から、`cargo build --locked` の後に実行する。
+Pythonアダプターの試験は、Python 3.14で既存Arenaと同版の `lisjong.policy_contract`・`lisjong.action_vocabulary` をimportできる環境（Linux）から、`cargo build --locked` の後に実行する。
 
 ```sh
 python -B -m unittest -v adapters.test_discard adapters.test_process adapters.test_run
