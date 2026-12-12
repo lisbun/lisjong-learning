@@ -38,7 +38,7 @@ RiichiLabの公開牌譜から学習し、強さと人間にとって有用な�
 
 ## 現在の状態
 
-[通常打牌モデル v1](docs/discard-v1.md) は、合法候補内での模倣学習・保存・再読込・候補別採点を行う。Rust stable / Edition 2024、外部crate依存なし。既存のArena環境向けに、対局単位の分割・教師行への変換・親Policyへの委譲・判断記録・Rust workerの起動と停止に使えるPythonアダプターと、初回学習の実行スクリプトを用意した（[実行準備](docs/initial-run.md)）。PythonとRustの実プロセス結合、合成10対局での学習・保存・再読込・評価・再現確認まで検証済み。Arenaからは公開interface [host.py](adapters/host.py) だけを読み、Arenaの入口（[#630](https://github.com/lisbun/lisjong-arena/issues/630)、[PR #631](https://github.com/lisbun/lisjong-arena/pull/631)）で合成モデルの半荘完走まで確認した。実牌譜の取得と版別replay、実データでの学習、開発seedでの対局、開発評価は未実施で、それぞれ個別承認を要する。
+[通常打牌モデル v1](docs/discard-v1.md) は、合法候補内での模倣学習・保存・再読込・候補別採点を行う。Rust stable / Edition 2024、外部crate依存なし。既存のArena環境向けに、対局単位の分割・教師行への変換・親Policyへの委譲・判断記録・Rust workerの起動と停止に使えるPythonアダプターと、初回学習の実行スクリプトを用意した（[実行準備](docs/initial-run.md)）。PythonとRustの実プロセス結合、合成10対局での学習・保存・再読込・評価・再現確認まで検証済み。Arenaからは公開interface [host.py](adapters/host.py) だけを読み、Arenaの入口（[#630](https://github.com/lisbun/lisjong-arena/issues/630)、[PR #631](https://github.com/lisbun/lisjong-arena/pull/631)）で合成モデルの半荘完走を確認し、承認を受けて開発seed 472000の合成モデルR0（6半荘）まで完走した。Linux / WSL2の環境構築は[実行準備](docs/initial-run.md)§1。実牌譜の取得と版別replay、実データでの学習、学習モデルでの開発比較（D18）は未実施で、それぞれ個別承認を要する。
 
 ```sh
 cargo fmt --check

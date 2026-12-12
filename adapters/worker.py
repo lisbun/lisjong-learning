@@ -96,7 +96,7 @@ class ScoreProcess:
         self._timeout = timeout
         self._closed = False
         self.sent: list[bytes] | None = [] if record else None
-        self.usage: dict | None = None  # the worker's own CPU and peak RSS, after exit
+        self.usage: dict | None = None  # CPU and peak RSS after exit; see usage_summary
         self._stderr = tempfile.TemporaryFile()
         try:
             self._proc = subprocess.Popen(
@@ -261,7 +261,7 @@ class WorkerPolicy:
 
     @property
     def usage(self) -> dict | None:
-        """The worker's own CPU seconds and peak RSS, once closed or aborted."""
+        """CPU seconds and peak RSS (see usage_summary), once closed or aborted."""
         return self.process.usage
 
     def __enter__(self):
@@ -312,8 +312,8 @@ def fit_model(
 ) -> bytes:
     """Run `fit` once on the exact rows and return the new model bytes.
 
-    If `usage` is a dict, it receives the worker's own CPU seconds and peak RSS,
-    also when the fit fails or is stopped.
+    If `usage` is a dict, it receives the child's CPU seconds and peak RSS
+    (see usage_summary), also when the fit fails or is stopped.
 
     The child writes into a private directory; `path` appears only after a clean exit
     and is never replaced. CPU and address-space limits (Linux) are set on the child
