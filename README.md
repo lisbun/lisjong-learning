@@ -52,6 +52,8 @@ cargo build --release --locked
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。
 
-[CI](.github/workflows/ci.yml) はmain向けPRのheadとmain反映後に同じ検査とfmt・Clippy・テストを実行する。CIは過去のcommitや任意の秘密情報・生データを網羅しない。送信前に変更履歴と内容も確認する。通常のmerge・closeは引き続き個別承認が必要。
+[CI](.github/workflows/ci.yml) はmain向けPRのheadとmain反映後に同じ検査とfmt・Clippy・テストを実行する。CIは過去のcommitや任意の秘密情報・生データを網羅しない。送信前に変更履歴と内容も確認する。mainへの反映にはPRとGitHub Actionsの `quality` 成功が必要。通常開発のmerge・close・完了後cleanupは [Project #106](https://github.com/lisbun/lisjong-project/issues/106) と [AGENTS.md](AGENTS.md) のレビュー・完了条件に従う。
 
-開発規則は [AGENTS.md](AGENTS.md) を参照。ソースコード、牌譜、学習済みモデルの公開・ライセンス方針は別々に判断する。
+## 公開範囲
+
+ソースコードと文書を公開して開発する。牌譜・学習データ・学習済みモデルの公開は別判断とし、Issue・PRの添付やActionsログにも含めない。今回の公開に伴うライセンスの新規付与・変更はない。
