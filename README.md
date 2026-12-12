@@ -26,7 +26,15 @@ RiichiLabの公開牌譜から学習し、強さと人間にとって有用な�
 - [lisjong-arena](https://github.com/lisbun/lisjong-arena): 対局実行、牌譜再構築、棋力評価。
 - [lisjong-play](https://github.com/lisbun/lisjong-play): 人間との対局・UI。
 
-既存コードの一括移管やエンジン・Arenaの再実装は目的としない。既存Stable・稼働botは新規開発によって変更しない。横断責務の正式な更新はProject側で個別に扱う。
+既存コードの一括移管やエンジン・Arenaの再実装は目的としない。既存Stable・稼働botは新規開発によって変更しない。責務は[Project #75](https://github.com/lisbun/lisjong-project/issues/75)に従う。訓練と推論の意味・解析・説明はここで管理し、実行・観測・比較はArena、ルールはengineが担う。AI coreからArenaへの逆依存やprivate実装の無断公開を避ける。
+
+## Policy状態
+
+- **Learning Stable** は既存lisjongのexact L2a M1+R1（[採用記録](https://github.com/lisbun/lisjong-project/issues/127#issuecomment-6743073814)）。既存identityとartifactの管理先を維持する。
+- **Learning Development** は未指定。指定・更新・切り戻しはAIが担い、ここに根拠・理由・exact revision、親Policy・設定・教師・データ・モデルdigest等の来歴、未確認・不通過・判定不能の別と該当Issue / PRを残す。Hybridでは親の強さと学習による追加利益を分ける。
+- 固定baselineは長期比較用、稼働版は個別承認したdeployment。Overallや自動昇格は運用しない。重要な棋力判断には適合する独立正式評価が必要。Stable変更・学習・実戦の承認は独立して扱う。
+
+[MVP #1](https://github.com/lisbun/lisjong-learning/issues/1)の設計は文書整合と並行できる。新規取得はHOLD。実際のライセンス切替、終了時刻、帰属、取得負荷、版別再構築、利用範囲と実行承認を先に確認する。旧ログ・bot・weightへ新条件を広げない。
 
 ## 現在の状態
 
