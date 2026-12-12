@@ -49,6 +49,7 @@
 - merge前に対象head SHA、検証結果・未確認の理由と影響、レビュー結論とblocking解消をPRへ記録。同一headの必要CI・full suiteと保護・required reviewを満たす。原則squash、expected head SHAを指定し、head変更時は差分・レビュー・CIを再確認する。個別保留・draft・未決判断があればmerge / closeしない。
 - 全条件と証拠が揃う場合だけ完了closeする。実測待ち等の部分完了は `Refs`、全体完了のみ `Closes`。重複・置換・中止等は根拠・引継ぎ先・適切な終了理由を残し、未解決のscopeや方針を勝手に終了扱いしない。
 - 変更担当または明示的な引継ぎ先が完了を確認する。cleanupは不要な作業branchに限定し、長期branch・未保存作業を削除しない。merge commit・Issue状態・cleanup・残件を報告する。
+- commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行し、送信前に全commitのpathと内容を確認する。GitHub経由の変更も送信前に同等の確認を行う。mergeには対象headのGitHub Actions `quality` 成功が必要。CIは送信後の検査で、直pushや検査の迂回を防ぐ強制力はない。
 - **#106 未適用**。全repoへの方針は決定済み。main保護・必要CI・秘密情報と禁止artifactの保護・レビュー条件を確認し適用を記録するまで、通常のmerge・Issue / PR closeは個別のユーザー承認が必要。#118・#135やこのPR自体による代替は不可。
 
 ## 安全と証拠
