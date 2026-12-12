@@ -21,8 +21,8 @@ seat used `compare_parent=True`. A host may check these relations; their meaning
 here and changes only with a new `SUMMARY_SCHEMA`.
 
 Loading: `adapters` is a namespace package (no `__init__.py`). A host imports this module
-from the bound files only, and refuses ignored files such as `__pycache__` under
-`adapters/`; run this repository's tests with `python -B`.
+from the bound files only: every file under `adapters/` must equal the commit's blob, so
+extra files such as `__pycache__` are refused; run this repository's tests with `python -B`.
 """
 
 from .discard_policy import SUMMARY_SCHEMA, DecisionSummary
