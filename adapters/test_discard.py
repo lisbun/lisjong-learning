@@ -181,6 +181,7 @@ def replay(game, observe):
         unsupported_reason=None,
         forced_rows=0,
         rows=tuple(rows),
+        unresolved_reasons=(("teacher_action_unmappable", 1),),
     )
 
 
@@ -198,6 +199,14 @@ class GameTests(unittest.TestCase):
             {r.game for r in part.train}.isdisjoint(r.game for r in part.validation)
         )
         self.assertEqual({r.row for r in part.train}, {b"T1 68 " + REQUEST})
+        self.assertEqual(
+            [(s.split, s.decisions, s.forced, s.model_rows) for s in part.summaries],
+            [("validation", 2, 0, 2), ("train", 2, 0, 2), ("train", 2, 0, 2)],
+        )
+        self.assertEqual(
+            {s.unresolved for s in part.summaries},
+            {(("teacher_action_unmappable", 1),)},
+        )
 
     def test_duplicate_identity_fails_before_replay(self):
         a, b, _ = self.games
@@ -214,6 +223,7 @@ class GameTests(unittest.TestCase):
             ("supported", False),
             ("rows", ()),
             ("forced_rows", 1),
+            ("unresolved_reasons", (("teacher_action_unmappable", -1),)),
         ):
 
             def broken(game, observe):

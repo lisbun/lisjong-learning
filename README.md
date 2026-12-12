@@ -38,13 +38,19 @@ RiichiLabの公開牌譜から学習し、強さと人間にとって有用な�
 
 ## 現在の状態
 
-[通常打牌モデル v1](docs/discard-v1.md) は、合法候補内での模倣学習・保存・再読込・候補別採点を行う。Rust stable / Edition 2024、外部crate依存なし。既存のArena環境向けに、対局単位の分割・教師行への変換・親Policyへの委譲・判断記録に使えるPythonアダプターを用意した。検証対象は小さな合成例。実牌譜の取得と版別replay、実データでの学習、半荘完走、開発評価は未実施。
+[通常打牌モデル v1](docs/discard-v1.md) は、合法候補内での模倣学習・保存・再読込・候補別採点を行う。Rust stable / Edition 2024、外部crate依存なし。既存のArena環境向けに、対局単位の分割・教師行への変換・親Policyへの委譲・判断記録・Rust workerの起動と停止に使えるPythonアダプターと、初回学習の実行スクリプトを用意した（[実行準備](docs/initial-run.md)）。PythonとRustの実プロセス結合、合成10対局での学習・保存・再読込・評価・再現確認まで検証済み。実牌譜の取得と版別replay、実データでの学習、半荘完走、開発評価は未実施で、それぞれ個別承認を要する。
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
+```
+
+Pythonアダプターの試験は、Python 3.14で既存Arenaと同版の `lisjong.policy_contract`・`lisjong.action_vocabulary` をimportできる環境（POSIX）から、`cargo build --locked` の後に実行する。
+
+```sh
+python -B -m unittest -v adapters.test_discard adapters.test_process adapters.test_run
 ```
 
 ## 変更の検査

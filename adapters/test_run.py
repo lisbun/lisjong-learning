@@ -1,0 +1,264 @@
+"""The initial-run script on synthetic games with the real worker. No real data or matches."""
+
+import json
+import shutil
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from adapters import synthetic
+from adapters.games import prepare_games
+from adapters.run import (
+    NEW_LICENSE_CUTOFF,
+    PLAN,
+    RIICHILAB_SOURCE,
+    ROOT,
+    Stop,
+    load_manifest,
+    require_content,
+    run,
+    split_row,
+    synthetic_manifest,
+    verify,
+)
+from adapters.test_process import WORKER, assert_no_children
+
+
+def setUpModule():
+    from adapters import test_process
+
+    test_process.setUpModule()
+
+
+def manifest(**changes) -> dict:
+    m = json.loads(synthetic_manifest())
+    m.update(changes)
+    return m
+
+
+def riichilab() -> dict:
+    return manifest(
+        data_kind="riichilab",
+        source={**RIICHILAB_SOURCE, "attribution": "RiichiLab", "changes": "replayed"},
+        replay={
+            "riichienv": "0.4.12",
+            "arena_revision": "a" * 40,
+            "lisjong_revision": "b" * 40,
+        },
+    )
+
+
+def encode(m: dict) -> bytes:
+    return json.dumps(m).encode()
+
+
+class RehearsalTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_rehearsal_records_metrics_resources_and_verifies(self):
+        out = self.dir / "run"
+        record = run(
+            synthetic_manifest(), synthetic.replay, out, WORKER, require_clean=False
+        )
+        self.assertEqual(json.loads((out / "run.json").read_bytes()), record)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(
+            sorted(p.name for p in out.iterdir()),
+            ["manifest.json", "model.txt", "run.json", "train.rows", "validation.rows"],
+        )
+        part = prepare_games(synthetic.games(10), 2, synthetic.replay)
+        self.assertEqual(
+            (out / "train.rows").read_bytes(), b"".join(e.row for e in part.train)
+        )
+        splits = [(g["game_id"], g["split"]) for g in record["games"]]
+        self.assertEqual(splits, [(s.game.game_id, s.split) for s in part.summaries])
+        self.assertEqual([s for _, s in splits].count("validation"), 2)
+        for name, n in (
+            ("train", len(part.train)),
+            ("validation", len(part.validation)),
+        ):
+            m = record["metrics"][name]
+            self.assertEqual(m["rows"], n)
+            self.assertTrue(0 <= m["accuracy"] <= 1)
+            self.assertLess(m["loss"], m["uniform_loss"])  # designed synthetic teacher
+        self.assertEqual(
+            set(record["resources"]["stages"]),
+            {"preflight", "replay", "fit", "evaluate"},
+        )
+        for stage in record["resources"]["stages"].values():
+            self.assertTrue(all(v >= 0 for v in stage.values()))
+        self.assertGreater(record["resources"]["host_peak_rss_bytes"], 0)
+        self.assertGreater(record["resources"]["run_dir_bytes"], 0)
+        self.assertEqual(record["plan"]["fields"]["games"], 10)
+        self.assertEqual(len(record["code"]["worker_sha256"]), 64)
+        self.assertEqual(
+            verify(out, WORKER)["model_sha256"], record["files"]["model.txt"]["sha256"]
+        )
+        assert_no_children(self)
+
+        for name, data in (
+            ("model.txt", b"discard-linear-v1 0 0 0 0 0 0 0 0\n"),
+            ("train.rows", b""),
+        ):
+            copy = self.dir / f"tampered-{name}"
+            shutil.copytree(out, copy)
+            (copy / name).write_bytes(data)
+            with self.assertRaises(ValueError):
+                verify(copy, WORKER)
+        import sys
+
+        with self.assertRaises(ValueError):
+            verify(out, (sys.executable,))
+
+    def test_labels_stay_on_the_host(self):
+        part = prepare_games(synthetic.games(10), 2, synthetic.replay)
+        for e in part.train + part.validation:
+            label, request, legal = split_row(e.row)
+            self.assertEqual(e.row, f"T1 {label} ".encode() + request)
+            self.assertTrue(request.startswith(b"D1 ") and label in legal)
+            self.assertNotIn(e.game.game_id.encode(), request)
+
+    def test_output_must_be_new_and_outside_git(self):
+        for out in (
+            self.dir,
+            ROOT / "runs-must-not-be-here",
+            self.dir / "missing" / "run",
+        ):
+            with self.assertRaises(ValueError):
+                run(
+                    synthetic_manifest(),
+                    synthetic.replay,
+                    out,
+                    WORKER,
+                    require_clean=False,
+                )
+        self.assertFalse((ROOT / "runs-must-not-be-here").exists())
+        out = self.dir / "real"
+        with self.assertRaises(ValueError):  # real data never runs from a dirty tree
+            run(
+                encode(riichilab()),
+                synthetic.replay,
+                out,
+                WORKER,
+                require_clean=False,
+            )
+        self.assertFalse(out.exists())
+
+    def test_stops_are_recorded_and_final(self):
+        out = self.dir / "limit"
+        plan = replace(PLAN, max_rows_per_split=10)
+        with self.assertRaises(Stop):
+            run(
+                synthetic_manifest(),
+                synthetic.replay,
+                out,
+                WORKER,
+                plan=plan,
+                require_clean=False,
+            )
+        record = json.loads((out / "run.json").read_bytes())
+        self.assertEqual(record["status"], "stopped")
+        self.assertIn("teacher rows exceed", record["stop_reason"])
+        self.assertFalse((out / "model.txt").exists())
+        with self.assertRaises(ValueError):
+            verify(out, WORKER)
+
+        def unsupported(game, observe):
+            result = synthetic.replay(game, observe)
+            if game.game_id == "synthetic-03":
+                result.supported = False
+            return result
+
+        out = self.dir / "replay"
+        with self.assertRaises(ValueError):
+            run(synthetic_manifest(), unsupported, out, WORKER, require_clean=False)
+        record = json.loads((out / "run.json").read_bytes())
+        self.assertEqual(record["status"], "stopped")
+        self.assertEqual(
+            sorted(p.name for p in out.iterdir()), ["manifest.json", "run.json"]
+        )
+
+        for plan in (
+            replace(PLAN, max_run_seconds=0),
+            replace(PLAN, max_host_rss_bytes=1),
+        ):
+            out = self.dir / "early"
+            with self.assertRaises(Stop):
+                run(
+                    synthetic_manifest(),
+                    synthetic.replay,
+                    out,
+                    WORKER,
+                    plan=plan,
+                    require_clean=False,
+                )
+            self.assertFalse(out.exists())
+
+
+class ManifestTests(unittest.TestCase):
+    def test_valid_riichilab_manifest_and_content_check(self):
+        kind, games = load_manifest(encode(riichilab()))
+        self.assertEqual((kind, len(games)), ("riichilab", 10))
+        self.assertEqual({len(g.teachers) for g in games}, {4})
+        game = games[0]
+        self.assertEqual(
+            require_content(game, game.game_id.encode()), game.game_id.encode()
+        )
+        with self.assertRaises(ValueError):
+            require_content(game, b"other bytes")
+
+    def test_fail_closed(self):
+        def game(**changes):
+            m = riichilab()
+            m["games"][0].update(changes)
+            return m
+
+        early = "2026-12-12T23:59:59Z"
+        cases = [
+            manifest(schema="lisjong-learning-game-manifest-v2"),
+            manifest(data_kind="tenhou"),
+            manifest(extra=1),
+            {
+                **riichilab(),
+                "source": {**riichilab()["source"], "license": "CC-BY-SA-4.0"},
+            },
+            {**riichilab(), "source": {**riichilab()["source"], "attribution": ""}},
+            {
+                **riichilab(),
+                "replay": {**riichilab()["replay"], "arena_revision": "main"},
+            },
+            manifest(
+                data_kind="riichilab"
+            ),  # synthetic source cannot pass as RiichiLab
+            game(ended_at=early, acquired_at=early),
+            game(acquired_at=early),
+            game(ended_at="2026-12-13 00:00:00"),
+            game(game_mode="4p-red-east"),
+            game(game_id="has space"),
+            game(content_sha256="A" * 64),
+            game(teachers=[[0, 1], [1, 2], [2, 3]]),
+            game(teachers=[[0, 1], [1, 2], [2, 3], [2, 4]]),
+            game(teachers=[[0, True], [1, 2], [2, 3], [3, 4]]),
+            game(teachers=[[0, -1], [1, 2], [2, 3], [3, 4]]),
+            game(note="x"),
+        ]
+        for m in cases:
+            with self.subTest(m=json.dumps(m)[:80]), self.assertRaises(ValueError):
+                load_manifest(encode(m))
+        with self.assertRaises(ValueError):
+            load_manifest(b'{"schema": 1, "schema": 2}')
+        short = riichilab()
+        short["games"].pop()
+        with self.assertRaises(Stop):  # never topped up
+            load_manifest(encode(short))
+        self.assertEqual(NEW_LICENSE_CUTOFF, "2026-12-13T00:00:00Z")
+
+
+if __name__ == "__main__":
+    unittest.main()
