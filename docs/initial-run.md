@@ -25,7 +25,7 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 - 合成10対局から作った教師行で実Rustの `fit` を実行し、保存・再読込・SHA-256照合・合法候補の採点と選択・候補別logitと判断経路の記録が一致する。同じ行から同じbyte列のモデルができ、2回の独立した読込で同じ選択とlogitになる。
 - 強制手・リーチ後・ツモ牌なしは親Policyへ委譲し、workerへ何も送らない。workerへ送るのはモデル1行と `D1` 要求だけで、要求は自席の手牌・ツモ牌・合法打牌にだけ依存する（他家の点数・場況・ドラ表示を変えても同じbyte列）。
 - digest・形式の不一致はprocess起動前に拒否する。教師付き行・不正・過大な要求を受けた実workerは異常終了し、ホストは停止する。workerの強制終了、不正応答（候補・選択・非有限値）、応答期限超過、過大行、異常終了、入力終了後の残留・遅延終了は、親へ代替せずに停止し、processを回収する（Linuxでは未回収の子processがないことも確認）。要求外の出力は次の送信時または終了時に検出して停止する。応答に要求IDがないため、検出より前の1判断が遅れて届いた行を答えとして受け取り得る（実workerは要求ごとに1行だけ返すので発生しない。必要になれば応答に要求番号を加える版を作る）。
-- `fit` の期限超過・CPU上限・メモリ上限で子processを止め、出力を残さない。試験は停止理由（期限、SIGKILL、MemoryError）まで確認し、上限がなければ同じ子processが有効なモデルを書いて成功する構成にしている。
+- `fit` の期限超過・CPU上限・メモリ上限で子processを止め、出力を残さない。試験は停止理由（期限、SIGKILL、MemoryError）と経過時間まで確認する。メモリ用の子processは上限がなければ有効なモデルを書いて成功し、CPU用は上限がなければ期限で止まり停止理由が一致しないため、どちらも上限が効かなければ失敗する。停止時もworker自身のCPU時間とpeak RSSを記録する。
 
 ## 2. 初回実データ学習の計画（承認待ち）
 
@@ -38,10 +38,10 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 | 教師 | 全4席の、Arenaの再構築で合法手と一意に一致した実打のうち、自席ツモあり・リーチ前・全合法手が打牌で2候補以上の通常打牌。強制手は数えるが教師にしない。未解決行は理由別件数を記録し、推測で補わない |
 | 学習 | ゼロ初期化から TRAIN を1 pass（分割順、対局内は観測順）、学習率0.05 |
 | 記録 | TRAIN / VALIDATION別の教師行数・平均交差エントロピー（nats）・模倣一致率・全候補同点時の参照loss。段階別のwall time・CPU時間（ホスト・回収済み子process）、ホストのpeak RSS、`fit` と採点のworkerそれぞれのCPU時間・peak RSS（exec前のfork元ホストの像を含む上限値）、回収済み子process全体（git・rustcを含む）の最大RSS、開始時の空き容量、実行ディレクトリの容量 |
-| 上限 | 全体wall 30分、教師行は各分割2万行以下、`fit` はwall 60秒・CPU 60秒・address space 1 GiB、採点の1応答5秒、ホストpeak RSS 4 GiB、開始時の空き容量1 GiB以上、実行ディレクトリ64 MiB以下。全体wallとホストRSSは対局・行・段階の区切りで検査するため、1回のreplay中は止められない。外側の上限（例: `systemd-run --user --scope -p MemoryMax=4G -p RuntimeMaxSec=1800` または `timeout 1800`）の下で実行する |
+| 上限 | 全体wall 30分、教師行は各分割2万行以下、`fit` はwall 60秒・CPU 60秒・address space 1 GiB、採点の1応答5秒、ホストpeak RSS 4 GiB、開始時の空き容量1 GiB以上、実行ディレクトリ64 MiB以下。全体wallとホストRSSは対局・行・段階の区切りで検査するため、1回のreplay中は止められない。外側の上限（例: `systemd-run --user --scope -p MemoryMax=4G timeout -s INT -k 60 2100 …`）の下で実行する。時間は内部の30分より長くして内部の停止を先に働かせ、SIGINTで止める |
 | AWS・課金 | なし |
 
-**停止条件**（停止したrunは再開しない。追加取得・入替・再分割・条件変更で補わない）: 件数が10でない、manifestの未知項目・重複・型や版の不一致、新条件前の終了時刻、対局ID・内容hashの重複、内容hashと取得物の不一致、replayの失敗・unsupported・観測と確定行の不一致、空の分割、教師行の上限超過、workerの異常・期限超過・不正応答、上記の資源上限超過、未commitの変更、固定値と異なる計画（実データrunでは不可）。入力・出力先・空き容量・作業treeの事前検査で拒否した場合は何も作らず、例外を記録とする。実行ディレクトリの作成後は、どの例外でも `run.json` に `stopped`・理由・それまでの資源を残す（中断のみ `interrupted`）。
+**停止条件**（停止したrunは再開しない。追加取得・入替・再分割・条件変更で補わない）: 件数が10でない、manifestの未知項目・重複・型や版の不一致、新条件前の終了時刻、対局ID・内容hashの重複、内容hashと取得物の不一致、replayの失敗・unsupported・観測と確定行の不一致、空の分割、教師行の上限超過、workerの異常・期限超過・不正応答、上記の資源上限超過、未commitの変更、固定値と異なる計画（実データrunでは不可）。入力・出力先・空き容量・作業treeの事前検査で拒否した場合は何も作らず、例外を記録とする。実行ディレクトリの作成後は、どの例外でも `run.json` に `stopped`・理由・それまでの資源を残す（SIGINTによる中断は `interrupted`）。SIGTERM・SIGKILL・OOMで外部から止められると `run.json` は残らず `verify` も通らない。その場合も停止として扱い、外側の終了状態を記録する。
 
 **来歴とmanifest**: 取得担当のホストが `lisjong-learning-game-manifest-v1` を作る。`data_kind`（`riichilab` / `synthetic`）、`source`（提供元・URL・ライセンスとそのURL・帰属表示・変更内容）、`replay`（RiichiEnv版、Arena・lisjongのcommit）、各対局の `game_id`、元データの `content_sha256`、`ended_at` / `acquired_at`（UTC）、`source_ref`、`game_mode`、全席の `teachers`（席とbot IDの対応）を持つ。未知の項目・値、取得時刻が終了時刻より前または未来のものは拒否する。`synthetic` は組込みの合成fixtureと完全に一致する場合だけ受け付ける。帰属表示は #86 の例に実際の変更内容を補って記載する。bot IDは教師選別にだけ使い、推論には渡さない。
 

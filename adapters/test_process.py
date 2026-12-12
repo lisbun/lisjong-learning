@@ -45,7 +45,7 @@ if sys.argv[2] == "fit":
     while mode == "spin":
         pass
     if mode == "alloc":
-        b = bytearray(1 << 30)
+        b = bytearray(1 << 29)
     # Reached only if no limit stopped the child: a valid model, so fit would succeed.
     open(sys.argv[3], "w").write("discard-linear-v1 0 0 0 0 0 0 0 0\n")
     sys.exit(0)
@@ -342,17 +342,18 @@ class FaultTests(unittest.TestCase):
             )
             for mode, limits, cause in cases:
                 with self.subTest(mode=mode):
-                    started = time.monotonic()
+                    started, usage = time.monotonic(), {}
                     with self.assertRaisesRegex(WorkerError, cause):
-                        fit_model(fake(mode), row, path, **limits)
+                        fit_model(fake(mode), row, path, usage=usage, **limits)
                     self.assertLess(time.monotonic() - started, 10)
+                    self.assertEqual(set(usage), {"cpu_seconds", "peak_rss_bytes"})
                     self.assertEqual(list(Path(tmp).iterdir()), [])
                     assert_no_children(self)
             usage = {}  # without limits the same child succeeds; its own usage is kept
             self.assertTrue(
                 fit_model(fake("alloc"), row, path, timeout=20, usage=usage)
             )
-            self.assertGreater(usage["peak_rss_bytes"], 1 << 30)
+            self.assertGreater(usage["peak_rss_bytes"], 1 << 29)
             self.assertGreater(usage["cpu_seconds"], 0)
 
 

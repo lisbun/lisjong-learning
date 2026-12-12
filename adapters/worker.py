@@ -301,7 +301,8 @@ def fit_model(
 ) -> bytes:
     """Run `fit` once on the exact rows and return the new model bytes.
 
-    If `usage` is a dict, it receives the worker's own CPU seconds and peak RSS.
+    If `usage` is a dict, it receives the worker's own CPU seconds and peak RSS,
+    also when the fit fails or is stopped.
 
     The child writes into a private directory; `path` appears only after a clean exit
     and is never replaced. CPU and address-space limits (Linux) are set on the child
@@ -330,6 +331,7 @@ def fit_model(
         writer = threading.Thread(
             target=_feed, args=(proc.stdin, b"".join(rows)), daemon=True
         )
+        spent = None
         try:
             if limited:
                 _apply_limits(proc.pid, cpu_seconds, memory_bytes)
@@ -337,21 +339,21 @@ def fit_model(
             spent = _reap(proc, timeout)
         except subprocess.TimeoutExpired:
             _kill(proc)
-            _reap(proc)
+            spent = _reap(proc)
             raise WorkerError("fit exceeded its deadline") from None
         except BaseException:
             _kill(proc)
-            _reap(proc)
+            spent = _reap(proc)
             raise
         finally:
+            if usage is not None:
+                usage.update(usage_summary(spent) or {})
             if writer.ident is not None:
                 writer.join(timeout)
             try:
                 proc.stdin.close()
             except OSError:
                 pass
-        if usage is not None:
-            usage.update(usage_summary(spent) or {})
         if proc.returncode != 0:
             raise WorkerError(
                 f"fit exited with status {proc.returncode}: {_stderr_tail(stderr)}"
