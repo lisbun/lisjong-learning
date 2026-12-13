@@ -1,6 +1,6 @@
 mod discard;
 
-use discard::{Decision, Format, Model, V2};
+use discard::{Decision, Format, Model, V1, V2};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, ErrorKind::InvalidData, Read, Write};
@@ -79,6 +79,15 @@ fn score(mut input: impl BufRead, output: impl Write) -> io::Result<()> {
     }
 }
 
+/// Issue #17 diagnosis only: the v1 feature vectors of label-free `D1` requests.
+/// Takes no model and no label; the play and fit paths are unchanged.
+fn features(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    while let Some(line) = row(&mut input)? {
+        writeln!(output, "{}", V1::parse(&line)?.describe())?;
+    }
+    output.flush()
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let input = io::stdin().lock();
@@ -98,9 +107,10 @@ fn main() -> io::Result<()> {
             fit_v2(input, Path::new(path), expected)
         }
         [cmd] if cmd == "score" => score(input, io::stdout().lock()),
+        [cmd] if cmd == "features" => features(input, io::stdout().lock()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | score",
+            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | score | features",
         )),
     }
 }

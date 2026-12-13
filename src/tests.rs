@@ -332,3 +332,50 @@ fn varying_flag_learns_a_positive_weight_toward_genbutsu_teachers() {
     assert!(fit_bytes(false, rows, 2).is_err());
     assert!(fit_bytes(true, &format!("T1 {}\n", ROWS[0]), 1).is_err());
 }
+
+#[test]
+fn features_are_the_scored_vectors_and_take_no_label_or_other_version() {
+    let mut out = Vec::new();
+    features(format!("{HAND}\n{HAND}\n").as_bytes(), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], lines[1]);
+    // 5m hand copy, 5m tsumogiri, 9m, East, red 5m: the red copy and the plain copy
+    // differ only in the red flag; hand and tsumogiri only in the tsumogiri flag.
+    assert_eq!(
+        lines[0],
+        "F1 8:0,0,0,0,2,0,0,0 9:0,0,0,1,2,0,0,0 16:0,1,0,0,0,0,0,0 \
+         54:1,0,0,0,0,0,0,0 68:0,0,1,0,2,0,0,0"
+    );
+    // Logits are the dot products of these vectors with the weights.
+    let weights = [0.5, -1.0, 2.0, 0.25, -0.75, 1.5, -2.0, 3.0];
+    let header = format!(
+        "discard-linear-v1 {}",
+        weights.map(|w| w.to_string()).join(" ")
+    );
+    let model = Model::decode(&header).unwrap();
+    let scored = predict(&model, HAND);
+    for (pair, logit) in lines[0].split(' ').skip(1).zip(scored.split(' ').skip(2)) {
+        let (id, xs) = pair.split_once(':').unwrap();
+        let (id2, value) = logit.split_once(':').unwrap();
+        let dot: f64 = xs
+            .split(',')
+            .zip(weights)
+            .map(|(x, w)| x.parse::<f64>().unwrap() * w)
+            .sum();
+        assert_eq!(id, id2);
+        assert_eq!(dot, value.parse::<f64>().unwrap());
+    }
+    for bad in [
+        format!("T1 9 {HAND}\n"),
+        format!("{} -\n", HAND.replacen("D1", "D2", 1)),
+        "D1 4 4,4 9\n".to_string(),
+        HAND.to_string(), // no trailing newline
+    ] {
+        assert!(features(bad.as_bytes(), &mut Vec::new()).is_err(), "{bad}");
+    }
+    let mut empty = Vec::new();
+    features(&b""[..], &mut empty).unwrap();
+    assert!(empty.is_empty());
+}
