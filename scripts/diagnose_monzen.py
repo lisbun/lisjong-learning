@@ -383,6 +383,91 @@ def _reconstruct(train_games, rows, entries, by_id, raw_dir, materialize, check)
     return train, record, observed
 
 
+def reproduce(worker, old_worker, models, train, train_rows, saved_15, limits, meter):
+    """Old and new worker answer the saved v1 model alike; #15's v2 strata reproduce.
+
+    Returns the v1 scores (choices, losses), the parsed v1 lines and the v2 scores.
+    """
+    model_v1, model_v2 = models
+    check = meter.check
+    requests = [split_row(r)[1] for r in train_rows]
+    old, meter.worker["old_worker_score_v1"] = cg.responses(
+        old_worker, model_v1, requests, limits, check
+    )
+    new, meter.worker["new_worker_score_v1"] = cg.responses(
+        worker, model_v1, requests, limits, check
+    )
+    if old != new:
+        raise Stop("new worker answers the saved v1 model differently")
+    parsed_v1 = [parse_scores(line, r.legal) for line, r in zip(new, train)]
+    v1 = cg.Scored(
+        tuple(c for c, _ in parsed_v1),
+        tuple(cg._loss(s, r.label) for (_, s), r in zip(parsed_v1, train)),
+    )
+    usage = {}
+    v2 = cg.score(worker, model_v2, train, limits, check, usage)
+    meter.worker["score_v2"] = usage["usage"]
+    strata = json.loads(json.dumps(cg.by_stratum(train, {"v1": v1, "v2": v2})))
+    if strata != saved_15["train"]["in_sample_by_stratum"]:
+        raise Stop("#15 TRAIN in-sample strata are not reproduced")
+    return v1, parsed_v1, v2
+
+
+@dataclass
+class Scan:
+    items: list  # (row index, seat-hand key, own discard ordinal), observation order
+    hands: dict  # seat-hand key -> _Hand
+    kinds: Counter  # observed decisions by kind
+    reasons: Counter  # gate reasons of own turns
+
+
+def scan_gate(train_games, observed, train, check) -> Scan:
+    """G-v1 on every observed decision; each G decision must be its saved TRAIN row."""
+    # The very context objects the rows were paired with (same observation).
+    index_of = {id(r.context): i for i, r in enumerate(train)}
+    scan = Scan([], {}, Counter(), Counter())
+    hands = scan.hands
+    for index, gid, _ in train_games:
+        for obs in observed[gid]:
+            check()
+            d = obs.decision
+            kind = obs.decision_kind.value
+            scan.kinds[kind] += 1
+            key = _seat_hand(index, d)
+            hand = hands.setdefault(key, _Hand(obs.bot_id))
+            if type(obs.teacher_action) is RiichiAction:
+                hand.teacher_riichi = True
+            if kind != "turn":
+                continue
+            turn = closed_turn(d)
+            gate = evaluate(d, turn)
+            scan.reasons[gate.reason.value] += 1
+            if not hand.first_seen:
+                hand.first_seen = True
+                if turn is not None and turn.own_discard_ordinal == 1:
+                    hand.haipai = turn.pre_draw_shanten
+            if turn is not None:
+                o = turn.own_discard_ordinal
+                if turn.tenpai_discard and hand.first_tenpai_discard is None:
+                    hand.first_tenpai_discard = o
+                if turn.riichi_legal and hand.first_riichi_legal is None:
+                    hand.first_riichi_legal = o
+            if not gate.in_g:
+                if hand.g_ordinals and hand.exit_reason is None:
+                    hand.exit_reason = gate.reason.value
+                continue
+            i = index_of.get(id(d))
+            if i is None or training_row(d, obs.teacher_action) != train[i].v1:
+                raise Stop("a G decision is not its saved TRAIN row")
+            if train[i].stratum != "Z0" or train[i].safe:
+                raise Stop("a G row carries a riichi genbutsu flag")
+            if hand.first_tenpai_discard is not None:
+                hand.reentry_g += 1
+            hand.g_ordinals.append(turn.own_discard_ordinal)
+            scan.items.append((i, key, turn.own_discard_ordinal))
+    return scan
+
+
 def _identity_of(config: Config, run_dir, old_worker, materialization, compare_dir):
     """Every fixed identity before the data is read; returns what the run records."""
     checked = stage_a._check_inputs(run_dir, old_worker, config.compare.stage_c.stage_a)
@@ -506,77 +591,31 @@ def diagnose(
                 check,
             )
         with meter.stage("reproduce"):
-            requests = [split_row(r)[1] for r in train_rows]
-            old, meter.worker["old_worker_score_v1"] = cg.responses(
-                old_worker, model_v1, requests, limits, check
+            v1, parsed_v1, v2 = reproduce(
+                worker,
+                old_worker,
+                (model_v1, model_v2),
+                train,
+                train_rows,
+                saved_15,
+                limits,
+                meter,
             )
-            new, meter.worker["new_worker_score_v1"] = cg.responses(
-                worker, model_v1, requests, limits, check
-            )
-            if old != new:
-                raise Stop("new worker answers the saved v1 model differently")
-            parsed_v1 = [parse_scores(line, r.legal) for line, r in zip(new, train)]
-            v1 = cg.Scored(
-                tuple(c for c, _ in parsed_v1),
-                tuple(cg._loss(s, r.label) for (_, s), r in zip(parsed_v1, train)),
-            )
-            usage = {}
-            v2 = cg.score(worker, model_v2, train, limits, check, usage)
-            meter.worker["score_v2"] = usage["usage"]
-            strata = json.loads(json.dumps(cg.by_stratum(train, {"v1": v1, "v2": v2})))
-            if strata != saved_15["train"]["in_sample_by_stratum"]:
-                raise Stop("#15 TRAIN in-sample strata are not reproduced")
         result["reproduction"] = {
             "train_rows_byte_identical": True,
-            "old_and_new_worker_s1_identical_rows": len(new),
+            "old_and_new_worker_s1_identical_rows": len(train_rows),
             "v2_in_sample_strata_reproduced": True,
         }
 
         # ---- phase 1: G on every observed decision ----
-        # The very context objects the rows were paired with (same observation).
-        index_of = {id(r.context): i for i, r in enumerate(train)}
-        kinds, reasons = Counter(), Counter()
-        hands: dict[tuple, _Hand] = {}
-        g_items = []  # (row index, seat-hand key, own discard ordinal)
         with meter.stage("gate"):
-            for index, gid, _ in train_games:
-                for obs in observed[gid]:
-                    check()
-                    d = obs.decision
-                    kind = obs.decision_kind.value
-                    kinds[kind] += 1
-                    key = _seat_hand(index, d)
-                    hand = hands.setdefault(key, _Hand(obs.bot_id))
-                    if type(obs.teacher_action) is RiichiAction:
-                        hand.teacher_riichi = True
-                    if kind != "turn":
-                        continue
-                    turn = closed_turn(d)
-                    gate = evaluate(d, turn)
-                    reasons[gate.reason.value] += 1
-                    if not hand.first_seen:
-                        hand.first_seen = True
-                        if turn is not None and turn.own_discard_ordinal == 1:
-                            hand.haipai = turn.pre_draw_shanten
-                    if turn is not None:
-                        o = turn.own_discard_ordinal
-                        if turn.tenpai_discard and hand.first_tenpai_discard is None:
-                            hand.first_tenpai_discard = o
-                        if turn.riichi_legal and hand.first_riichi_legal is None:
-                            hand.first_riichi_legal = o
-                    if not gate.in_g:
-                        if hand.g_ordinals and hand.exit_reason is None:
-                            hand.exit_reason = gate.reason.value
-                        continue
-                    i = index_of.get(id(d))
-                    if i is None or training_row(d, obs.teacher_action) != train[i].v1:
-                        raise Stop("a G decision is not its saved TRAIN row")
-                    if train[i].stratum != "Z0" or train[i].safe:
-                        raise Stop("a G row carries a riichi genbutsu flag")
-                    if hand.first_tenpai_discard is not None:
-                        hand.reentry_g += 1
-                    hand.g_ordinals.append(turn.own_discard_ordinal)
-                    g_items.append((i, key, turn.own_discard_ordinal))
+            scan = scan_gate(train_games, observed, train, check)
+        kinds, reasons, hands, g_items = (
+            scan.kinds,
+            scan.reasons,
+            scan.hands,
+            scan.items,
+        )
         observed.clear()
 
         with meter.stage("parent_and_features"):

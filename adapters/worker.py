@@ -4,6 +4,7 @@
 The subcommand and its arguments are appended here. No shell is used.
 """
 
+import math
 import os
 import queue
 import signal
@@ -15,7 +16,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from .discard_policy import V1, V2, DiscardPolicy, Version, check_model
+from .discard_policy import C0, C2, V1, V2, DiscardPolicy, Version, check_model
 
 MAX_RESPONSE = 8192
 
@@ -310,6 +311,7 @@ def fit_model(
     memory_bytes: int | None = None,
     usage: dict | None = None,
     version: Version = V1,
+    stats: dict | None = None,
 ) -> bytes:
     """Run `fit` once on the exact rows and return the new model bytes.
 
@@ -319,6 +321,10 @@ def fit_model(
     If `usage` is a dict, it receives the child's CPU seconds and peak RSS
     (see usage_summary), also when the fit fails or is stopped.
 
+    The batch versions C0 / C2 (Issue #19) also print one `FIT1` record; it must be
+    exact and, if `stats` is a dict, is stored there (iterations, backtracks, objective,
+    max_gradient). v1 / v2 output stays discarded.
+
     The child writes into a private directory; `path` appears only after a clean exit
     and is never replaced. CPU and address-space limits (Linux) are set on the child
     before any input is sent; the worker does no work until it reads its rows.
@@ -326,8 +332,9 @@ def fit_model(
     path = Path(path)
     if not rows or timeout <= 0:
         raise ValueError("training rows and a positive timeout are required")
-    if version not in (V1, V2):
+    if version not in (V1, V2, C0, C2):
         raise ValueError("unknown worker protocol version")
+    batch = version in (C0, C2)
     if any(not r.startswith(version.label) or not r.endswith(b"\n") for r in rows):
         raise ValueError("training rows must be newline-terminated rows of the version")
     if path.exists():
@@ -336,12 +343,13 @@ def fit_model(
     with (
         tempfile.TemporaryDirectory(dir=path.parent) as private,
         tempfile.TemporaryFile() as stderr,
+        tempfile.TemporaryFile() as stdout,
     ):
         staged = Path(private, "model")
         proc = subprocess.Popen(
             [*worker, version.fit_command, os.fspath(staged), str(len(rows))],
             stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
+            stdout=stdout if batch else subprocess.DEVNULL,
             stderr=stderr,
             env=_environment(),
         )
@@ -380,5 +388,38 @@ def fit_model(
         model = staged.read_bytes()
         if model.count(b"\n") != 1 or not model.startswith(version.model):
             raise WorkerError("fit produced an unexpected model encoding")
+        if batch:
+            stdout.seek(0)
+            record = parse_fit_record(stdout.read(MAX_RESPONSE + 1))
+            if stats is not None:
+                stats.update(record)
         os.link(staged, path)  # fails if path exists; never overwrites
     return model
+
+
+def parse_fit_record(data: bytes) -> dict:
+    """The exact `FIT1` line of a batch fit; anything else is a worker error."""
+    names = ("iterations", "backtracks", "objective", "max_gradient")
+    fields = data.split(b" ")
+    if (
+        len(data) > MAX_RESPONSE
+        or data.count(b"\n") != 1
+        or not data.endswith(b"\n")
+        or len(fields) != 5
+        or fields[0] != b"FIT1"
+    ):
+        raise WorkerError("fit produced an unexpected record")
+    record = {}
+    for name, field in zip(names, fields[1:]):
+        key, sep, value = field.rstrip(b"\n").decode("ascii", "replace").partition("=")
+        if key != name or not sep:
+            raise WorkerError("fit produced an unexpected record")
+        try:
+            record[name] = int(value) if name in names[:2] else float(value)
+        except ValueError:
+            raise WorkerError("fit produced an unexpected record") from None
+        if (name in names[:2] and value != str(record[name])) or record[name] < 0:
+            raise WorkerError("fit produced an unexpected record")
+    if not all(map(math.isfinite, (record["objective"], record["max_gradient"]))):
+        raise WorkerError("fit produced an unexpected record")
+    return record

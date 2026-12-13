@@ -35,6 +35,8 @@ from pathlib import Path
 from lisjong.belief.riichi_safe_tiles import derive_riichi_safe_tiles
 
 from adapters.discard_policy import (
+    C0,
+    C2,
     V1,
     V2,
     _action,
@@ -244,7 +246,9 @@ def responses(
     worker, model: bytes, requests, limits: Limits, check
 ) -> tuple[list, dict]:
     """Raw `S1` lines for label-free requests of the model's own version."""
-    tag = V2.request if model.startswith(V2.model) else V1.request
+    tag = next(
+        (v.request for v in (V2, C0, C2) if model.startswith(v.model)), V1.request
+    )
     proc = ScoreProcess(worker, timeout=limits.score_timeout_seconds)
     lines = []
     with proc:

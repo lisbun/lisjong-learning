@@ -98,6 +98,10 @@ V1 = Version(b"T1 ", b"D1 ", b"discard-linear-v1 ", "fit")
 # Issue #15: v1 plus one riichi genbutsu flag. Offline comparison only; DiscardPolicy
 # and WorkerPolicy (the play path) stay v1-only until a separate plan connects v2.
 V2 = Version(b"T2 ", b"D2 ", b"discard-linear-v2 ", "fit-v2")
+# Issue #19: one batch L2 Newton fit for both. C0 reads the v1 rows unchanged (local
+# shape only); C2 adds eleven host-computed semantic columns. Offline comparison only.
+C0 = Version(b"T1 ", b"D1 ", b"discard-batch-local-v1 ", "fit-batch-local")
+C2 = Version(b"T3 ", b"D3 ", b"discard-batch-semantic-v1 ", "fit-batch-semantic")
 
 
 def _kind(tile_type: TileType) -> int:
