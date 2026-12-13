@@ -256,10 +256,12 @@ fn score_stream_accepts_only_its_models_request_version() {
 }
 
 fn fit_bytes(v2: bool, rows: &str, n: usize) -> io::Result<String> {
+    // Tests run in parallel threads of one process: one path per call.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = env::temp_dir().join(format!(
-        "lisjong-synthetic-{}-{v2}-{}.tmp",
-        std::process::id(),
-        rows.len()
+        "lisjong-synthetic-{}-fit-{call}.tmp",
+        std::process::id()
     ));
     let result = if v2 {
         fit_v2(rows.as_bytes(), &path, n)

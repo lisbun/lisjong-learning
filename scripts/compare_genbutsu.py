@@ -590,6 +590,7 @@ def compare(
             "stage_a_result": stage_a_result,
             "stage_c_result": stage_c_result,
             "old_worker": Path(old_worker[0]),
+            "new_worker": Path(worker[0]),
         }
         before = {k: _file_digest(p) for k, p in inputs.items()}
     out.mkdir()
@@ -895,8 +896,13 @@ def compare(
         result["resources"] = meter.report(out)
         data = json.dumps(result, indent=2, sort_keys=True).encode()
         if len(data) > limits.max_output_bytes:
-            result = {k: result[k] for k in ("schema", "config", "resources")}
-            result |= {"status": "stopped", "stop_reason": "Stop: output too large"}
+            # Keep whether VALIDATION was opened: the access boundary stays auditable.
+            result = {k: result[k] for k in ("schema", "config", "resources")} | {
+                "validation": {"opened": result["validation"]["opened"]},
+                "status": "stopped",
+                "stop_reason": "Stop: output too large",
+                "stop_reason_before": result["stop_reason"],
+            }
             data = json.dumps(result, indent=2, sort_keys=True).encode()
         _create(out / "result.json", data)
     if result["status"] != "completed":

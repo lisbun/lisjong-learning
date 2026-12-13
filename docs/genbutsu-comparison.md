@@ -73,7 +73,7 @@
 | L2 | 全 fold の G 行をまとめた平均CE（行数加重）が v2 < v1 |
 | L3 | G 行のCEが改善した fold が6以上（G 行が0件の fold は改善なしと数える） |
 
-- 1つでも満たさなければ `hold_not_learned_on_train` として正常終了します。このとき `validation.rows`、VALIDATION 2対局の原本・metadata は、読み込みも hash 計算もしません。
+- 1つでも満たさなければ `hold_not_learned_on_train` として正常終了します。このとき `validation.rows` と VALIDATION 2対局の原本は、読み込みも hash 計算もしません。事前検査で読む `run.json`・`manifest.json` には、#1 で記録済みの VALIDATION 対局の ID・行数・v1 指標も含まれますが、行・原本・再構築には触れません。
 - LOGO の閾値は開発投資の関門で、統計的な検定ではありません。特徴は #12 で TRAIN から選んでいるので、LOGO も独立した評価ではありません。
 
 ### 段階2: 開発用VALIDATION（L1〜L3 をすべて満たした場合だけ）

@@ -469,6 +469,7 @@ class FixtureCompareTests(unittest.TestCase):
         self.assertEqual(result["validation"], {"opened": False})
         self.assertEqual(self.opened, self.train_ids)
         self.assertNotIn("validation.rows", result["inputs_unchanged"])
+        self.assertIn("new_worker", result["inputs_unchanged"])
         rep = result["reproduction"]
         self.assertTrue(rep["stage_c_reproduced"] and rep["v2_projects_onto_v1"])
         self.assertEqual(
@@ -625,6 +626,11 @@ class FixtureCompareTests(unittest.TestCase):
                     self.assertFalse(self.out.exists())
                 else:
                     self.assertEqual(self.saved()["status"], "stopped")
+                if name == "output":  # the access record survives truncation
+                    self.assertEqual(self.saved()["validation"], {"opened": False})
+                    self.assertEqual(
+                        self.saved()["stop_reason"], "Stop: output too large"
+                    )
                 assert_no_children(self)
 
     def test_swapped_notifications_stop(self):
