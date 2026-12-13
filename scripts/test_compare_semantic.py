@@ -320,6 +320,19 @@ class FixtureSemanticTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["result.json"])
         assert_no_children(self)
 
+    def test_rows_out_of_saved_order_stop(self):
+        real = dm.scan_gate
+
+        def reversed_scan(*args):
+            scan = real(*args)
+            scan.items.reverse()
+            return scan
+
+        with patch.object(dm, "scan_gate", reversed_scan), self.assertRaises(Stop):
+            self.compare()
+        self.assertIn("saved row order", self.saved()["stop_reason"])
+        self.assertFalse((self.out / "model.c0.txt").exists())
+
     def test_a_c2_row_that_is_not_its_saved_row_stops(self):
         real = cs.training_row_v3
 

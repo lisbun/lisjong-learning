@@ -30,6 +30,7 @@ import tempfile
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
+from itertools import pairwise
 from pathlib import Path
 
 from adapters.discard_policy import C0, C2, _action, parse_scores
@@ -477,6 +478,10 @@ def compare(
             per_game[key[0]] += 1
         if len(scan.items) != exp.g_rows or tuple(per_game) != exp.g_rows_by_game:
             raise Stop("G rows differ from #17")
+        # Canonical order: the saved TRAIN row order, for every fit and every sum.
+        order = [i for i, _, _ in scan.items]
+        if any(a >= b for a, b in pairwise(order)):
+            raise Stop("G rows are not in saved row order")
         rows: list[GRow] = []
         with meter.stage("semantic_rows"):
             for i, key, ordinal in scan.items:
