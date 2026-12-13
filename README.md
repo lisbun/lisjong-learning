@@ -54,6 +54,8 @@ Pythonアダプターの試験は、Python 3.14で既存Arenaと同版の `lisjo
 python -B -m unittest -v adapters.test_discard adapters.test_process adapters.test_run
 ```
 
+[Issue #12](https://github.com/lisbun/lisjong-learning/issues/12) 段階Aの[向聴差の診断](docs/shanten-diagnosis.md)（保存済みTRAIN行の教師とv1の打牌後向聴数の比較）も同じ環境で `python -B -m unittest -v scripts.test_diagnose_shanten` で試験する。
+
 ## 変更の検査
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。
