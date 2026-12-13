@@ -61,7 +61,7 @@ from .worker import MAX_RESPONSE, ScoreProcess, WorkerError
 
 ARMS = ("C2", "C0", "E")
 MODEL_VERSIONS = {"C0": C0, "C2": C2}
-MAX_MODEL_BYTES = 4096
+MAX_MODEL_BYTES = 1024  # the worker reads one model line of at most 1025 bytes
 SUMMARY_SCHEMA = "lisjong-learning-one-player-gate-summary-v1"
 
 # The only actions of a one-player decision. Reactions (pass, ron, calls) never occur.
@@ -142,12 +142,21 @@ class ExitPolicy:
 
     def choose_action(self, d: DecisionContext):
         discards = _discards(d)
+        riichi = d.input.players[d.input.self_seat].riichi
+        kinds = {type(a) for a in d.legal_actions}
+        if riichi is RiichiState.DECLARED and kinds != {DiscardAction}:
+            raise ValueError("the declaration discard offers discards only")
+        if riichi is RiichiState.ACCEPTED and kinds - {
+            DiscardAction,
+            TsumoAction,
+            AnkanAction,
+        }:
+            raise ValueError("after riichi only tsumogiri, tsumo or closed kan")
         tsumo = [a for a in d.legal_actions if type(a) is TsumoAction]
         if len(tsumo) > 1:
             raise ValueError("more than one tsumo action")
         if tsumo:
             return tsumo[0]
-        riichi = d.input.players[d.input.self_seat].riichi
         if riichi is RiichiState.ACCEPTED:
             if len(discards) != 1 or not discards[0].tsumogiri:
                 raise ValueError("after riichi only the tsumogiri discard is legal")
@@ -260,6 +269,8 @@ class ArmPolicy:
             chosen = self._gated.choose_action_with_analysis(d)
             stage = _STAGES[d.input.players[d.input.self_seat].riichi]
             turn = closed_turn(d) if stage is Stage.TURN else None
+            if stage is Stage.TURN and turn is None:
+                raise ValueError("a one-player turn has a drawn tile and no melds")
             tenpai = None if turn is None else turn.tenpai_discard
             analysis = ArmAnalysis(self.arm, chosen.analysis, stage, tenpai)
         except BaseException:

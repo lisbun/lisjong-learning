@@ -183,6 +183,20 @@ class ExitPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.choose(d)
 
+    def test_each_stage_refuses_actions_it_cannot_have(self):
+        d = declaration(TENPAI_MANY, 13, [(0, False), (8, False)])
+        win = TsumoAction(S0, d.input.own_hand.drawn_tile)
+        for extra in (win, RiichiAction(S0)):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.choose(only(d, d.legal_actions + (extra,)))
+        d = accepted(FAR, 31)
+        for extra in (RiichiAction(S0), KyuushuKyuuhaiAction(S0)):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.choose(only(d, d.legal_actions + (extra,)))
+        d = accepted((0, 0, 0, 1, 2, 9, 10, 11, 18, 19, 20, 27, 30), 0)
+        kan = AnkanAction(S0, tuple(tile(0) for _ in range(4)))
+        self.assertTrue(self.choose(only(d, d.legal_actions + (kan,))).tsumogiri)
+
     def test_otherwise_the_e_rule_and_never_a_kan_or_nine_terminals(self):
         d = turn(FAR, 31)
         d = only(d, d.legal_actions + (KyuushuKyuuhaiAction(S0),))
@@ -276,6 +290,12 @@ class ArmTests(unittest.TestCase):
             op.create_arm("C1")
         with self.assertRaises(ValueError):
             op.GateSummary("parent")
+
+    def test_a_turn_without_a_drawn_tile_is_refused(self):
+        hand = [tile(k) for k in FAR]
+        d = synthetic.context(S0, hand, None, synthetic.discards(S0, hand, None))
+        with self.assertRaises(ValueError):
+            op.create_arm("E").choose_action_with_analysis(d)
 
     def test_same_arm_twice_is_identical(self):
         decisions = [turn(FAR, 31), turn(ONE_AWAY, 11), turn(TENPAI_MANY, 30)]
@@ -450,6 +470,7 @@ class ModelArmTests(unittest.TestCase):
 
     def test_model_identity_is_checked_before_spawning(self):
         c0, c2 = self.models["C0"], self.models["C2"]
+        big = c2[:-1] + b" 0" * 600 + b"\n"
         cases = [
             ("C0", c2, sha256(c2).hexdigest()),  # the other version
             ("C2", c0, sha256(c0).hexdigest()),
@@ -457,6 +478,8 @@ class ModelArmTests(unittest.TestCase):
             ("C0", c0, sha256(c2).hexdigest()),  # wrong digest
             ("C2", c2 + c2, sha256(c2 + c2).hexdigest()),  # two lines
             ("C2", c2[:-1], sha256(c2[:-1]).hexdigest()),  # no newline
+            ("C2", big, sha256(big).hexdigest()),  # over the worker's line limit
+            ("C2", bytearray(c2), sha256(c2).hexdigest()),  # not bytes
         ]
         for name, model, digest in cases:
             with self.subTest(name=name), self.assertRaises(ValueError):

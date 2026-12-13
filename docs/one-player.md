@@ -26,7 +26,7 @@ Xは次の順に選ぶ。
 
 向聴・待ち・可視受入は lisjong `structural_efficiency`（通常形・七対子・国士。判断ごとに打牌前の `known_tile_counts` を1回、#19と同じ）。待ちは `effective_tile_types` で、手牌に4枚ある種類を含まない（その単騎は聴牌と数えない）。未見枚数はPolicyから見える既知枚数の補数で、実際の残り山ではない。入力は自席の `DecisionContext` だけ。
 
-一人麻雀の判断にない行動（見逃し・ロン・鳴き等）を含む合法手、打牌のない判断、1を超えるツモ和了、成立後のツモ切り以外の打牌は、fail closedする。
+一人麻雀の判断にない行動（見逃し・ロン・鳴き等）を含む合法手、打牌のない判断、1を超えるツモ和了、宣言牌での打牌以外の合法手、成立後のツモ切り・ツモ和了・暗槓以外の合法手、ツモ牌のない・副露のある立直前の手番は、fail closedする。段階ごとの合法手の契約は [host_one_player.py](../adapters/host_one_player.py) のdocstringを正本とする。
 
 ## 解析記録
 
@@ -44,7 +44,7 @@ Xは次の順に選ぶ。
 
 `host_one_player`（`lisjong-learning-one-player-host-v1`）だけをimportする。host-v1（[host.py](../adapters/host.py)）は変更しない。使い方・合法手の契約・`document()` の不変条件はモジュールのdocstringを正本とする。
 
-- C0/C2はモデルのbytesとSHA-256を受け取り、起動前に検査する：4096バイト以下、SHA-256一致、armのモデル見出し（`MODEL_HEADERS`）、末尾改行1つの1行。その後workerへ送り、`READY1` を要求する。Eはworker・モデルを受け取らない。
+- C0/C2はモデルのbytesとSHA-256を受け取り、起動前に検査する：1024バイト以下（workerが読むモデル行の上限内）、SHA-256一致、armのモデル見出し（`MODEL_HEADERS`）、末尾改行1つの1行。その後workerへ送り、`READY1` を要求する。Eはworker・モデルを受け取らない。
 - 開始局・armごとに新しいarmと `GateSummary` を作る。armはcontext managerとして使い、終了時にworkerの正常終了を要求する。エラーではworkerを止めて回収し、他の方策へ代替しない。
 - workerのCPU時間とpeak RSSは `usage`（Eは `None`）。
 
