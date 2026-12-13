@@ -54,7 +54,7 @@ Pythonアダプターの試験は、Python 3.14で既存Arenaと同版の `lisjo
 python -B -m unittest -v adapters.test_discard adapters.test_process adapters.test_run
 ```
 
-[Issue #12](https://github.com/lisbun/lisjong-learning/issues/12) 段階Aの[向聴差の診断](docs/shanten-diagnosis.md)（保存済みTRAIN行の教師とv1の打牌後向聴数の比較）も同じ環境で `python -B -m unittest -v scripts.test_diagnose_shanten` で試験する。
+[Issue #12](https://github.com/lisbun/lisjong-learning/issues/12) 段階Aの[向聴差の診断](docs/shanten-diagnosis.md)（保存済みTRAIN行の教師とv1の打牌後向聴数の比較）も同じ環境で `python -B -m unittest -v scripts.test_diagnose_shanten` で試験する。段階Cの[可視受入の診断](docs/ukeire-diagnosis.md)は、Arena `265ce05` の `tests` をPYTHONPATHに加えて `python -B -m unittest -v scripts.test_diagnose_ukeire` で試験する。
 
 ## 変更の検査
 
