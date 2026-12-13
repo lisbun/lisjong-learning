@@ -1,6 +1,6 @@
-# 初回学習・半荘接続の実行準備
+# 初回学習・半荘接続の実行記録と手順
 
-[MVP #1](https://github.com/lisbun/lisjong-learning/issues/1) の通常打牌モデル v1（[契約](discard-v1.md)）を、実牌譜が使えるようになった時点で最小の追加作業で学習・推論・対局へ進めるための準備。**本書は実行承認ではない。** [先行1件](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7663043177) は形式確認と保存まで。実データ学習や新規対局は別途承認を要する。
+[MVP #1](https://github.com/lisbun/lisjong-learning/issues/1) の[通常打牌モデル v1](discard-v1.md) は、WSL2で[初回学習](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7663333518)とD18を完了した。実行版はLearning `36f1e59`、Arena `265ce05`、lisjong `c0bf758`、engine `91af75e`。以下は当時の固定計画と実装の記録。**初回の承認は再実行や追加実行には適用しない。**
 
 ## 1. 構成と検証範囲
 
@@ -11,7 +11,7 @@
 | [host.py](../adapters/host.py) | Arena向けの公開interface（`lisjong-learning-host-v1`）。`WorkerPolicy`・`DecisionSummary`・`WorkerError` だけを公開する。Arenaはこのmoduleだけを読む（§5） |
 | [synthetic.py](../adapters/synthetic.py) | 試験とrehearsal専用の合成10対局。手牌は対局IDから決定的に作る（乱数・対局seedなし）。各席にモデル対象の打牌、強制手、リーチ後、鳴き後の打牌を含む |
 
-Python 3.14、[Arenaのpin](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/pyproject.toml) と同じ lisjong `c0bf758` の `lisjong.policy_contract`・`lisjong.action_vocabulary` がimportできる環境で、リポジトリ直下から実行する。`run.py` と資源制限はLinux（WSLを含む）専用。
+Python 3.14、[Arenaのpin](https://github.com/lisbun/lisjong-arena/blob/265ce0576af423e9a9c8a3cd555a006b9cc10488/pyproject.toml) と同じ lisjong `c0bf758` の `lisjong.policy_contract`・`lisjong.action_vocabulary` がimportできる環境で、リポジトリ直下から実行する。`run.py` と資源制限はLinux（WSLを含む）専用。
 
 ```sh
 cargo build --locked
@@ -42,7 +42,7 @@ Python環境は本リポジトリでは作らず、ArenaのvenvでArenaのpinと
 - digest・形式の不一致はprocess起動前に拒否する。教師付き行・不正・過大な要求を受けた実workerは異常終了し、ホストは停止する。workerの強制終了、不正応答（候補・選択・非有限値）、応答期限超過、過大行、異常終了、入力終了後の残留・遅延終了は、親へ代替せずに停止し、processを回収する（Linuxでは未回収の子processがないことも確認）。要求外の出力は次の送信時または終了時に検出して停止する。応答に要求IDがないため、検出より前の1判断が遅れて届いた行を答えとして受け取り得る（実workerは要求ごとに1行だけ返すので発生しない。必要になれば応答に要求番号を加える版を作る）。
 - `fit` の期限超過・CPU上限・メモリ上限で子processを止め、出力を残さない。試験は停止理由（期限、SIGKILL、MemoryError）と経過時間まで確認する。メモリ用の子processは上限がなければ有効なモデルを書いて成功し、CPU用は上限がなければ期限で止まり停止理由が一致しないため、どちらも上限が効かなければ失敗する。停止時もworkerのCPU時間とpeak RSSを記録する（peak RSSはLinuxではexec前の起動元processの像を含む上限値。§5）。
 
-## 2. 初回実データ学習の計画（承認待ち）
+## 2. 初回実データ学習の固定計画（実施済み）
 
 [#1の初回案](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7653566730) を固定値にした。値はすべて `run.py` の `Plan` に保持し、変更は別計画として扱う。`run.json` に計画のSHA-256を記録する。
 
@@ -64,7 +64,7 @@ v2の `ended_at` は確認できたUTC終了日 `YYYY-MM-DD`、分精度 `YYYY-M
 
 **保存と再現**: 実行ディレクトリはGit作業領域の外に新規作成し（既存なら拒否）、`manifest.json`・`train.rows`・`validation.rows`・`model.txt`・`run.json` を置く。`run.json` には計画・manifest・各ファイル・workerバイナリ・adapters各ファイル・lisjong契約ツリーのSHA-256、commitとclean状態、rustc・Python・platform・libcを記録する。`verify` は記録済みのファイルとworkerのdigestを照合し、別の一時ディレクトリで再学習したモデルのbyte一致と評価値の完全一致を確認する。浮動小数点の `exp` はplatformのlibmに依存するため、byte一致の再現は同じバイナリ・同じ環境に限る。生ログ・教師行・モデル・実行結果はcommit・公開・添付しない（公開は別判断）。
 
-**実行手順（承認後）**
+**初回の実行手順（概要）**
 
 1. clean・merged mainのcommitで `cargo build --release --locked`。
 2. 承認された方法で対象ログを取得し、Git外に保存してmanifestを作る。
@@ -72,9 +72,9 @@ v2の `ended_at` は確認できたUTC終了日 `YYYY-MM-DD`、分精度 `YYYY-M
 4. `python -B -m adapters.run verify` で再現を確認する。
 5. #1 に計画digest・各digest・指標・資源・停止の有無を記録する。データ本体は載せない。模倣一致率は棋力の証拠にしない。
 
-## 3. 実行前に個別承認が必要な事項
+## 3. 初回の個別承認範囲
 
-1. **取得**: 終了日時は上記の確認可能な精度でよい。[RiichiEnv Discussion #286](https://github.com/smly/RiichiEnv/discussions/286) の切替の実施と対象ログの実際の提供、取得経路（公式一括配布の有無）・頻度・負荷・キャッシュ方針、10対局の選定規則（内容を見る前に固定する。例: 指定UTC日付の提供一覧順で最初の `4p-red-half` 10件）。失敗時に入れ替えない。
+1. **取得**は[固定10対局](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7662882442)に限定した。公式UTC日付区分による終了日を採用し、先行1件の原本はhash照合して再利用。公開metadata 10件と残り9件の原本を取得した。入替・補充なし。
 2. **再構築**: RiichiEnv 0.4.12 に対応したArenaのrevision（§4）と、その版で再構築すること。
 3. **実行**: 上記の固定値・停止条件（ちょうど10対局への厳格化を含む）、実行環境（Linux / WSL のPython 3.14、Arena環境、外側の上限、AWSなし）、Git外の保存先。
 4. **結果の扱い**: 成立性の確認に限り、強者模倣や棋力の結論に使わない。Learning Developmentの指定は別判断。
@@ -107,7 +107,7 @@ cargo build --offline --release --locked
 PYTHONPATH="$A/tests" "$P" -B -m unittest -v scripts.test_initial10
 ```
 
-**以下は#1の実行票で版と条件を確定し、取得・学習・verifyを承認された場合のみ。** 上の変数と作業場所を引き継ぐ。receiptの出力は取得時に記録し、後から計算し直して置き換えない。
+**初回限定のコマンド例（実施済み）。** 実行条件は当時の[実行票v1](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7663227705)を参照。receiptの出力は取得時に記録し、後から計算し直して置き換えない。
 
 ```bash
 set -euo pipefail
@@ -145,26 +145,28 @@ R0 rehearsal（ユーザー承認、Arena main `96f8663`・本リポジトリ ma
 
 赤五・手出し / ツモ切り: engine `91af75e` の投影試験（赤と通常、手出しとツモ切りを別候補にする）、Arenaの対応付け試験、本リポジトリのPython・Rust試験で、engineからworkerまで別候補として保たれることを確認した。R0ではモデル経路の全判断でIDの重なり・不正候補が0件。R0でそうした候補が実際に現れた判断の数は、保存物に候補がないため数えていない。
 
-seedはArenaの既使用の開発seed（472000〜472006、registry外）に限り、正式評価用seedを使わない。
+R0・D18には承認された既使用の開発seedだけを使った。
 
-## 6. 最小の開発比較案（実行は別承認）
+## 6. 開発比較（実施済み）
 
-棋力の判断ではなく、半荘完走・判断経路・費用の確認と次の改善の判断に使う。Arena #630の入口で実行する。
+Arena #630の入口で、半荘完走・判断経路・費用を確認した。
 
 | 項目 | 案 |
 | --- | --- |
 | 比較 | A = 学習モデル + 親Policy（`WorkerPolicy`、`compare_parent=True`）、B = 親Policy単体。engine `91af75e`・`RuleSet.default()` 上で、seedごとにArena engine AABBと同じ6配置（AABB、ABAB、ABBA、BAAB、BABA、BBAA） |
-| 親Policy | Heuristic Stable `placement-aware-speed-call`（`PlacementAwareSpeedCallPolicy`、Arena pinのlisjong `c0bf758`）。理由: 採用済みのHeuristic Stableで、学習しない鳴き・リーチ・和了・押し引きを任せられる。ML依存とartifactがなく、学習済み要素を含むL2aより追加効果を分けやすい。判断をまたぐ状態を持たない設計で、親は全判断で1回だけ呼ばれる。採用時のrevisionとの同一性は主張しない |
+| 親Policy | Heuristic Stable `placement-aware-speed-call`（`PlacementAwareSpeedCallPolicy`、Arena pinのlisjong `c0bf758`）。理由: 採用済みのHeuristic Stableで、モデルの対象外の鳴き・リーチ・和了等を任せられる。モデル経路では親の打牌を比較にだけ用いる。ML依存とartifactがなく、学習済み要素を含むL2aより追加効果を分けやすい。判断をまたぐ状態を持たない設計で、親は全判断で1回だけ呼ばれる。採用時のrevisionとの同一性は主張しない |
 | 規模 | 段階0（R0、2026-12-12実施・完走、§5）: 合成モデル、1 seed block = 6半荘で、完走と記録 → 保存 → verify → 集計の経路を確認する（#439の既知development入力での確認。差・率を解釈しない）。段階1: 初回学習のモデルで3 seed block = 18半荘。結果を見て規模・条件を変えない |
-| 記録 | 完走数と停止理由、合法性（`execute_policy` の検証失敗0件が前提、1件でも停止）、モデル適用率と経路別件数、親との不一致数・率、費用（席ごとの判断時間の合計・最大（Aは親の比較呼び出しを含む）、worker CPU時間・peak RSS（上限値、§5）、半荘のwall・peak RSS）、seed blockごとの最終点のA−B差と役割別の平均順位、Arena #439 に従う局単位の和了率・放銃率・平均和了打点・平均放銃失点 |
+| D18の記録 | 完走・停止、判断経路、親との不一致、時間・資源、ブロック別の最終点差、平均順位、和了率・放銃率・リーチ率等。利用範囲は§7の訂正を優先する |
 | 停止 | 例外・期限超過・不正応答・違法手・資源上限・identityの不一致で全体を停止し、何も公開しない。失敗半荘を除外した集計や追加seed・入替による救済をしない |
 
 モデル経路の1判断ごとの所要時間分布（中央値・95%点）は記録しない。合成モデルでworker CPUが1半荘・1 workerあたり約5〜10 msと小さく、Aの判断時間は親の呼び出しが大半を占めるため。必要になればLearning側でworker往復の時間を記録する版を作る。
 
 正式な棋力判断は、別途事前固定した独立正式評価で行う。
 
-## 7. 未確認事項
+## 7. 実績と未確認事項（2026-12-13）
 
-残り9件の提供・個別形式、0.4.12での再構築成功率、実データの教師行数と分布、学習モデルでのengine上の完走と推論費用（開発seedでの実行は合成モデルのR0だけ）、初回実データでのWSL2実行、worker自身のpeak RSS（現在の記録は上限値）。
+- [初回学習](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7663333518)ではRiichiEnv 0.4.12で10/10対局を再構築し、unsupported・失敗・未解決は各0。TRAIN 3,536行、VALIDATION 817行。検証側の平均交差エントロピーは1.5512 nats、模倣一致率は52.63%。同一環境での再学習・再採点によるverify成功。この10対局の外での互換性・一般化は未確認。
+- [D18結果](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7664092295)（[訂正](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7664125490)を適用）はattempt 2で18/18半荘・205局、verify成功。先行STOPは別記録として維持。run wall 879.447秒、worker CPU合計0.321秒。worker単体のpeak RSSは未確認。
+- モデル経由はA席の4,516/9,030判断、親との不一致は2,751/4,516件。手出し・ツモ切りの違いも含む。保存集計には個々の候補別logitがなく、不一致の理由や選択の良否は特定できない。3ブロックのDEVELOPMENT結果から棋力の優劣は判定しない。
 
 Python試験はCIで実行しない。lisjongはPython 3.13以上（`typing.TypeIs`）を要し、runnerの標準Python（3.12）では動かない。CIへ入れるには、Python 3.14の導入（`actions/setup-python` の固定）と、lisjong `c0bf758` のsourceを作業treeの外に取得してimport pathへ置く手順が要る。workflowの変更とaction・外部取得の固定の確認を伴うため別作業とし、それまではPRに手元の結果（Python 3.14と3.13）を記録する。
