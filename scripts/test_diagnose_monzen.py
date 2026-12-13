@@ -10,7 +10,6 @@ import shutil
 import unittest
 from collections import Counter
 from dataclasses import replace
-from pathlib import Path
 from unittest.mock import patch
 
 import lisjong
@@ -53,7 +52,9 @@ class FeatureTests(unittest.TestCase):
         self.assertGreater(c.k, 1)
         self.assertTrue(c.unreachable and c.v1_tie)
         lowest = min(a for a in legal if vec[a] == vec[6])
-        self.assertFalse(dm.collision(vec, lowest, {a: float(a) for a in legal}).unreachable)
+        self.assertFalse(
+            dm.collision(vec, lowest, {a: float(a) for a in legal}).unreachable
+        )
         self.assertFalse(dm.collision(vec, lowest, {a: float(a) for a in legal}).v1_tie)
 
     def test_labels_and_bad_answers_fail_closed(self):
@@ -105,7 +106,7 @@ class TallyAndRuleTests(unittest.TestCase):
         self.assertEqual(Tally().document()["cross_entropy"], {"v1": None, "v2": None})
 
     def coverage(self, with_g, all_):
-        return {"seat_hands": {"with_g": with_g, "all": all_}}
+        return {"seat_hands": {"with_g": with_g, "with_own_turn": all_}}
 
     def test_rule_boundaries(self):
         rule = Rule()
@@ -121,8 +122,11 @@ class TallyAndRuleTests(unittest.TestCase):
         self.assertEqual(met["recommendation"], "design_same_g_bc_comparison_on_train")
         flagged = judge(
             self.coverage(29, 100),
-            {**g, "kind_agreement": {"teacher_parent": 270},
-             "collision": {"teacher_unreachable": 30}},
+            {
+                **g,
+                "kind_agreement": {"teacher_parent": 270},
+                "collision": {"teacher_unreachable": 30},
+            },
             games,
             rule,
         )
@@ -136,8 +140,12 @@ class TallyAndRuleTests(unittest.TestCase):
         )
         for change in ({"rows": 299}, None):
             with self.subTest(change):
-                short_games = dict(games, **{"5": {"rows": 19}}) if change is None else games
-                doc = judge(self.coverage(30, 100), {**g, **(change or {})}, short_games, rule)
+                short_games = (
+                    dict(games, **{"5": {"rows": 19}}) if change is None else games
+                )
+                doc = judge(
+                    self.coverage(30, 100), {**g, **(change or {})}, short_games, rule
+                )
                 self.assertFalse(doc["support"]["met"])
                 self.assertEqual(doc["recommendation"], "propose_data_plan_before_fit")
         empty = judge(self.coverage(0, 0), {**g, "rows": 0}, {}, rule)
@@ -226,8 +234,16 @@ class FixtureDiagnosisTests(unittest.TestCase):
         self.assertEqual(len(result["g"]["by_game"]), len(self.base.train_ids))
         self.assertEqual(sum(result["g"]["rows_by_teacher"].values()), g["rows"])
         hands = cov["seat_hands"]
-        self.assertLessEqual(hands["with_g"], hands["all"])
-        self.assertEqual(sum(hands["haipai_shanten"].values()), hands["all"])
+        self.assertEqual(hands["denominator"], "with_own_turn")
+        self.assertLessEqual(hands["with_g"], hands["with_own_turn"])
+        self.assertEqual(
+            hands["with_own_turn"] + hands["without_own_turn"], hands["observed"]
+        )
+        self.assertEqual(sum(hands["haipai_shanten"].values()), hands["with_own_turn"])
+        self.assertEqual(
+            result["judgment"]["coverage_share_denominator"],
+            "seat_hands.with_own_turn",
+        )
         self.assertEqual(sum(hands["exit_reasons"].values()), hands["with_g"])
         # The fixtures reach G (otherwise this run would test nothing on G rows).
         self.assertGreater(g["rows"], 0)
@@ -257,7 +273,8 @@ class FixtureDiagnosisTests(unittest.TestCase):
         ):
             with self.subTest(field):
                 config = replace(
-                    self.config, expected=replace(self.config.expected, **{field: value})
+                    self.config,
+                    expected=replace(self.config.expected, **{field: value}),
                 )
                 with patch.object(dm, "CONFIG", config):
                     self.assert_stops_before_output(config=config)
@@ -312,9 +329,10 @@ class FixtureDiagnosisTests(unittest.TestCase):
 
         with patch.object(dm, "evaluate", counting):
             result = self.diagnose()
-        self.assertEqual(dict(seen), {
-            k: v for k, v in result["coverage"]["turn_reasons"].items() if v
-        })
+        self.assertEqual(
+            dict(seen),
+            {k: v for k, v in result["coverage"]["turn_reasons"].items() if v},
+        )
 
 
 if __name__ == "__main__":

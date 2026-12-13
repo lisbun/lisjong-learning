@@ -131,6 +131,14 @@ UNVERIFIED = (
     "v1 and v2 were fitted on these TRAIN rows: their figures are in-sample",
     "G-v1 bounds are an experimental scope, not a safety guarantee",
     "outcomes after a decision (tenpai, riichi acceptance, wins) are not measured",
+    (
+        "seat-hand shares are over seat-hands with an observed own turn, not over"
+        " every started seat-hand (that count is not computed)"
+    ),
+    (
+        "coverage and first opportunities describe teacher states, not what a"
+        " learned policy would reach"
+    ),
 )
 
 
@@ -328,8 +336,9 @@ def judge(coverage: dict, g: dict, per_game: dict, rule: Rule) -> dict:
         g["collision"].get("teacher_unreachable", 0), n, rule.unreachable_share
     ):
         flags.append("local_features_cannot_express_teacher")
+    # Denominator: seat-hands with at least one observed own turn (not every start).
     hands = coverage["seat_hands"]
-    if not _at_least(hands["with_g"], hands["all"], rule.low_coverage_share):
+    if not _at_least(hands["with_g"], hands["with_own_turn"], rule.low_coverage_share):
         flags.append("low_g_coverage_review_boundary")
     return {
         "support": {
@@ -339,6 +348,7 @@ def judge(coverage: dict, g: dict, per_game: dict, rule: Rule) -> dict:
             "met": support,
         },
         "flags": flags,
+        "coverage_share_denominator": "seat_hands.with_own_turn",
         "recommendation": (
             "design_same_g_bc_comparison_on_train"
             if support
@@ -630,9 +640,15 @@ def diagnose(
             coverage = {
                 "decisions": dict(kinds),
                 "turn_reasons": {r.value: reasons[r.value] for r in REASONS},
+                # A seat-hand is (game, wind, round, honba, seat). `observed`: any
+                # decision of that seat was observed in the reconstruction;
+                # `with_own_turn`: at least one own `turn` (the share denominator).
+                # Seat-hands with no observed decision are not counted anywhere.
                 "seat_hands": {
+                    "denominator": "with_own_turn",
                     "observed": all_hands,
-                    "all": len(turn_hands),  # with at least one own turn
+                    "with_own_turn": len(turn_hands),
+                    "without_own_turn": all_hands - len(turn_hands),
                     "with_g": len(with_g),
                     "g_decisions_per_hand_with_g": _ratio(
                         sum(len(h.g_ordinals) for h in with_g), len(with_g)
