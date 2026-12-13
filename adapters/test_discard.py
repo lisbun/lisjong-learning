@@ -28,11 +28,15 @@ from lisjong.policy_contract import (
 
 from adapters.discard_policy import (
     SUMMARY_SCHEMA,
+    V2,
     DecisionSummary,
     DiscardAnalysis,
     DiscardPolicy,
     Route,
+    check_model,
+    request_v2,
     training_row,
+    training_row_v2,
 )
 from adapters.games import Game, prepare_games
 
@@ -236,6 +240,70 @@ def replay(game, observe):
         rows=tuple(rows),
         unresolved_reasons=(("teacher_action_unmappable", 1),),
     )
+
+
+def with_riichi_river(d, seat, tiles, riichi=RiichiState.ACCEPTED):
+    """Another seat with a river of `tiles` (in order) and the given riichi state."""
+    from lisjong.policy_contract import Discard
+
+    players = list(d.input.players)
+    river = tuple(Discard(t, False, i, None) for i, t in enumerate(tiles))
+    order = None if riichi is RiichiState.NONE else 0
+    players[int(seat)] = PlayerPublicState(25000, river, (), riichi, order)
+    i = d.input
+    return replace(
+        d, input=PolicyInput(i.self_seat, i.round, tuple(players), i.own_hand)
+    )
+
+
+class V2RequestTests(unittest.TestCase):
+    """Issue #15: the v2 request is the v1 request plus public genbutsu kinds."""
+
+    def test_v2_extends_the_unchanged_v1_request(self):
+        d = context()
+        self.assertEqual(training_row(d, d.legal_actions[1]), b"T1 16 " + REQUEST)
+        self.assertEqual(request_v2(d)[0], b"D2 4 4,4,8,27,34 8,9,16,54,68 -\n")
+        self.assertEqual(
+            training_row_v2(d, d.legal_actions[1]), b"T2 16 " + request_v2(d)[0]
+        )
+        # 5m from the riichi river covers red, ordinary and drawn fives (one kind).
+        d = with_riichi_river(context(), Seat(2), (RED, EAST))
+        self.assertEqual(request_v2(d)[0], b"D2 4 4,4,8,27,34 8,9,16,54,68 4,27\n")
+        self.assertEqual(
+            request_v2(d)[1],
+            dict(
+                zip(
+                    (8, 9, 16, 54, 68),
+                    [
+                        d.legal_actions[3],
+                        d.legal_actions[4],
+                        d.legal_actions[1],
+                        d.legal_actions[2],
+                        d.legal_actions[0],
+                    ],
+                )
+            ),
+        )
+
+    def test_common_river_of_every_riichi_player_only(self):
+        d = with_riichi_river(context(), Seat(2), (NINE, EAST))
+        d = with_riichi_river(d, Seat(3), (EAST, FIVE), RiichiState.DECLARED)
+        self.assertTrue(request_v2(d)[0].endswith(b" 27\n"))
+        # A non-riichi river never counts.
+        d = with_riichi_river(context(), Seat(2), (NINE,), RiichiState.NONE)
+        self.assertTrue(request_v2(d)[0].endswith(b" -\n"))
+
+    def test_v2_only_on_the_model_route_and_v1_policy_refuses_v2_models(self):
+        for d in (context(riichi=RiichiState.ACCEPTED), context(draw=None)):
+            self.assertIsNone(training_row_v2(d, d.legal_actions[0]))
+            with self.assertRaises(ValueError):
+                request_v2(d)
+        d = context()
+        with self.assertRaises(ValueError):
+            training_row_v2(d, DiscardAction(Seat(1), EAST, True))
+        model = V2.model + b"0 0 0 0 0 0 0 0 1\n"
+        with self.assertRaises(ValueError):
+            check_model(model, sha256(model).hexdigest())
 
 
 class GameTests(unittest.TestCase):

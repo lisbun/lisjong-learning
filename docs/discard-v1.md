@@ -51,6 +51,8 @@ class Observed:
         return execute_policy_with_trace(self.policy, decision, self.sink)
 ```
 
+[Issue #15](https://github.com/lisbun/lisjong-learning/issues/15) の v2（`D2`/`T2`/`discard-linear-v2`/`fit-v2`）は、この v1 の契約を変えない別の版として追加した。定義と比較は [genbutsu-comparison.md](genbutsu-comparison.md) を参照する。v1 のモデルは v2 の要求を、v2 のモデルは v1 の要求を拒否する。
+
 ## 合成テスト
 
 - `cargo test --locked` でRustの学習計算、専用形式の保存と読込、採点、拒否条件、Python側の合成例と同じバイト列による実プロセス応答を検査する。
