@@ -277,9 +277,15 @@ def tradeoff(rows, preds) -> dict:
     Minimum-shanten candidates have `shanten_gap` 0; among them the visible-ukeire
     maxima have `ukeire_gap` 0. `distinguishable`: some minimum-shanten candidate has
     a positive `ukeire_gap`; there the gap of a minimum-shanten choice is summed.
-    `value_at_stake`: a maximum-ukeire candidate discards a yakuhai pair
-    (`yakuhai_pair_break`) or a dora (`discard_dora` > 0); there a choice keeps value
-    if it does neither.
+    `*_on_distinguishable` use each policy's own denominator (the rows where it chose
+    minimum shanten). The paired comparison is `*_on_common`: distinguishable rows
+    where the teacher, C0 and C2 all chose minimum shanten (one shared denominator;
+    rates are undefined when it is 0).
+    `value_at_stake`: at least one maximum-ukeire candidate discards a yakuhai pair
+    (`yakuhai_pair_break`) or an indicated dora (`discard_dora` > 0); there a choice
+    keeps value if it does neither. It does not mean every fastest discard loses
+    value, nor that speed and value always conflict; red fives and settled han are
+    not counted.
     """
     sg, ug = _COL["shanten_gap"], _COL["ukeire_gap"]
     pb, dd = _COL["yakuhai_pair_break"], _COL["discard_dora"]
@@ -291,8 +297,11 @@ def tradeoff(rows, preds) -> dict:
         "min_shanten_on_distinguishable": dict.fromkeys(POLICIES, 0),
         "max_ukeire_on_distinguishable": dict.fromkeys(POLICIES, 0),
         "keeps_value_on_value_at_stake": dict.fromkeys(POLICIES, 0),
+        "common_rows": 0,
+        "max_ukeire_on_common": dict.fromkeys(POLICIES, 0),
     }
     gaps = {p: [] for p in POLICIES}
+    common_gaps = {p: [] for p in POLICIES}
     for i, r in enumerate(rows):
         cols = r.columns
         mins = [a for a in r.legal if cols[a][sg] == 0]
@@ -312,7 +321,17 @@ def tradeoff(rows, preds) -> dict:
                 out["keeps_value_on_value_at_stake"][p] += (
                     cols[a][pb] == 0 and cols[a][dd] == 0
                 )
+        if distinguishable and all(cols[a][sg] == 0 for a in choices.values()):
+            out["common_rows"] += 1
+            for p, a in choices.items():
+                out["max_ukeire_on_common"][p] += a in top
+                common_gaps[p].append(cols[a][ug])
     out["ukeire_gap_sum_on_distinguishable"] = {p: math.fsum(gaps[p]) for p in gaps}
+    n = out["common_rows"]
+    out["ukeire_gap_sum_on_common"] = {p: math.fsum(v) for p, v in common_gaps.items()}
+    out["max_ukeire_rate_on_common"] = {
+        p: (v / n if n else None) for p, v in out["max_ukeire_on_common"].items()
+    }
     return out
 
 
