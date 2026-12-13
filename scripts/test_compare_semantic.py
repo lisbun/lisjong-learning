@@ -143,6 +143,35 @@ class MetricTests(unittest.TestCase):
             (doc["distinguishable_rows"], doc["value_at_stake_rows"]), (0, 0)
         )
 
+    def test_common_rows_share_one_denominator(self):
+        # Same shape twice: 8 max ukeire, 16 slower, 24 raises shanten.
+        shape = {8: {}, 16: {"ukeire_gap": 0.5}, 24: {"shanten_gap": 0.5}}
+        only_c2_worse = self.row(shape, 16)  # C2 picks 24: not a common row
+        all_min = self.row(shape, 16)  # all three at minimum shanten
+        preds = {
+            "c0": [self.pred(8), self.pred(8)],
+            "c2": [self.pred(24), self.pred(8)],
+        }
+        doc = cs.tradeoff([only_c2_worse, all_min], preds)
+        # Per-policy denominators differ (teacher 2, C0 2, C2 1)...
+        self.assertEqual(
+            doc["min_shanten_on_distinguishable"], {"teacher": 2, "c0": 2, "c2": 1}
+        )
+        # ...the paired view uses the one row where all three are at minimum.
+        self.assertEqual(doc["common_rows"], 1)
+        self.assertEqual(doc["max_ukeire_on_common"], {"teacher": 0, "c0": 1, "c2": 1})
+        self.assertEqual(
+            doc["max_ukeire_rate_on_common"], {"teacher": 0.0, "c0": 1.0, "c2": 1.0}
+        )
+        self.assertEqual(
+            doc["ukeire_gap_sum_on_common"], {"teacher": 0.5, "c0": 0.0, "c2": 0.0}
+        )
+        none = cs.tradeoff([only_c2_worse], {m: preds[m][:1] for m in cs.MODELS})
+        self.assertEqual(none["common_rows"], 0)
+        self.assertEqual(
+            none["max_ukeire_rate_on_common"], dict.fromkeys(cs.POLICIES, None)
+        )
+
     def test_semantic_columns_can_split_a_local_collision(self):
         r = self.row({8: {"discard_dora": 0.5}, 16: {}}, 16)
         vectors = [{8: (0.0,) * 8, 16: (0.0,) * 8}]
@@ -272,6 +301,12 @@ class FixtureSemanticTests(unittest.TestCase):
         for key in ("by_own_discard_ordinal", "by_haipai_shanten", "by_teacher"):
             self.assertEqual(sum(g["rows"] for g in diag[key].values()), exp.g_rows)
         self.assertEqual(diag["tradeoff"]["rows"], exp.g_rows)
+        t = diag["tradeoff"]
+        for p in cs.POLICIES:
+            self.assertLessEqual(
+                t["common_rows"], t["min_shanten_on_distinguishable"][p]
+            )
+            self.assertLessEqual(t["max_ukeire_on_common"][p], t["common_rows"])
         self.assertIn("monzen_result", result["inputs_unchanged"])
 
     def assert_stops_before_output(self, **kw):
