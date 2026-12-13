@@ -23,7 +23,7 @@ from lisjong.policy_contract import (
 )
 
 from adapters import host, synthetic
-from adapters.discard_policy import Route, _route
+from adapters.discard_policy import V1, V2, Route, _route
 from adapters.games import prepare_games
 from adapters.test_discard import MODEL, context
 from adapters.worker import ScoreProcess, WorkerError, WorkerPolicy, fit_model
@@ -307,6 +307,35 @@ class RealWorkerTests(unittest.TestCase):
             self.assertEqual(list(self.dir.iterdir()), [])
         with self.assertRaises(ValueError):
             self.fit([b"D1 4 4,27 9,54\n"])
+
+    def test_v2_fit_is_separate_and_v1_rows_reproduce_v1_weights(self):
+        part = partition()
+        v1_rows = [e.row for e in part.train]
+        # No riichi in the synthetic games: every v2 row carries `-`.
+        v2_rows = [
+            b"T2" + r[2:].replace(b" D1 ", b" D2 ", 1)[:-1] + b" -\n" for r in v1_rows
+        ]
+        v1 = self.fit(v1_rows, "v1")
+        v2 = fit_model(WORKER, v2_rows, self.dir / "v2", timeout=30, version=V2)
+        self.assertEqual(
+            v2, b"discard-linear-v2" + v1[len(b"discard-linear-v1") : -1] + b" 0\n"
+        )
+        for rows, version in ((v1_rows, V2), (v2_rows, V1)):
+            with self.assertRaises(ValueError):
+                fit_model(WORKER, rows, self.dir / "x", timeout=30, version=version)
+        self.assertFalse((self.dir / "x").exists())
+        # The v1 scoring stream refuses a v2 model's requests and vice versa.
+        request = v2_rows[0].split(b" ", 2)[2]
+        for model, line in ((v1, request), (v2, v1_rows[0].split(b" ", 2)[2])):
+            with ScoreProcess(WORKER, timeout=5) as proc:
+                proc.write(model)
+                proc.flush()
+                self.assertEqual(proc.readline(16), b"READY1\n")
+                proc.write(line)
+                proc.flush()
+                with self.assertRaises(WorkerError):
+                    proc.readline(8192)
+        assert_no_children(self)
 
 
 class FaultTests(unittest.TestCase):

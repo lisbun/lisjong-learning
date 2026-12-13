@@ -1,6 +1,6 @@
 mod discard;
 
-use discard::{Decision, Model};
+use discard::{Decision, Format, Model, V2};
 use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, ErrorKind::InvalidData, Read, Write};
@@ -16,8 +16,15 @@ fn row(input: &mut impl BufRead) -> io::Result<Option<String>> {
     }
 }
 
-fn fit(mut input: impl BufRead, path: &Path, expected: usize) -> io::Result<()> {
-    let mut model = Model::default();
+fn fit_version<const N: usize>(
+    mut input: impl BufRead,
+    path: &Path,
+    expected: usize,
+) -> io::Result<()>
+where
+    Decision<N>: Format,
+{
+    let mut model = Model::<N>::default();
     for _ in 0..expected {
         let line =
             row(&mut input)?.ok_or_else(|| io::Error::new(InvalidData, "missing training row"))?;
@@ -27,25 +34,49 @@ fn fit(mut input: impl BufRead, path: &Path, expected: usize) -> io::Result<()> 
         return Err(io::Error::new(InvalidData, "invalid training row count"));
     }
     let encoded = model.encode();
-    Model::decode(&encoded)?;
+    Model::<N>::decode(&encoded)?;
     // No output until every row passes. Never replace an existing artifact.
     let mut file = File::create_new(path)?;
     writeln!(file, "{encoded}")?;
     file.sync_all()
 }
 
-fn score(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    // The host verifies the model digest and sends those exact bytes once.
-    let header = row(&mut input)?.ok_or_else(|| io::Error::new(InvalidData, "missing model"))?;
-    let model = Model::decode(&header)?;
+/// v1 rows (`T1`) only. Unchanged contract of the initial run.
+fn fit(input: impl BufRead, path: &Path, expected: usize) -> io::Result<()> {
+    fit_version::<8>(input, path, expected)
+}
+
+/// v2 rows (`T2`) only. A separate subcommand, so v1 callers can never get a v2 model.
+fn fit_v2(input: impl BufRead, path: &Path, expected: usize) -> io::Result<()> {
+    fit_version::<9>(input, path, expected)
+}
+
+fn serve<const N: usize>(
+    model: Model<N>,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> io::Result<()>
+where
+    Decision<N>: Format,
+{
     writeln!(output, "READY1")?;
     output.flush()?;
     while let Some(line) = row(&mut input)? {
-        let decision = Decision::parse(&line)?;
+        let decision = Decision::<N>::parse(&line)?;
         writeln!(output, "{}", model.predict(&decision))?;
         output.flush()?;
     }
     Ok(())
+}
+
+fn score(mut input: impl BufRead, output: impl Write) -> io::Result<()> {
+    // The host verifies the model digest and sends those exact bytes once.
+    // The header's version fixes the only request format this stream accepts.
+    let header = row(&mut input)?.ok_or_else(|| io::Error::new(InvalidData, "missing model"))?;
+    match header.split_ascii_whitespace().next() {
+        Some(V2::MODEL) => serve(Model::<9>::decode(&header)?, input, output),
+        _ => serve(Model::<8>::decode(&header)?, input, output),
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -59,10 +90,17 @@ fn main() -> io::Result<()> {
                 .ok_or_else(|| io::Error::new(InvalidData, "invalid row count"))?;
             fit(input, Path::new(path), expected)
         }
+        [cmd, path, count] if cmd == "fit-v2" => {
+            let expected = count
+                .to_str()
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| io::Error::new(InvalidData, "invalid row count"))?;
+            fit_v2(input, Path::new(path), expected)
+        }
         [cmd] if cmd == "score" => score(input, io::stdout().lock()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | score",
+            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | score",
         )),
     }
 }

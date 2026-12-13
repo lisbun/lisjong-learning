@@ -56,6 +56,8 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [Issue #12](https://github.com/lisbun/lisjong-learning/issues/12) 段階Aの[向聴差の診断](docs/shanten-diagnosis.md)（保存済みTRAIN行の教師とv1の打牌後向聴数の比較）も同じ環境で `python -B -m unittest -v scripts.test_diagnose_shanten` で試験する。段階Cの[可視受入の診断](docs/ukeire-diagnosis.md)は、Arena `265ce05` の `tests` をPYTHONPATHに加えて `python -B -m unittest -v scripts.test_diagnose_ukeire` で試験する。
 
+[Issue #15](https://github.com/lisbun/lisjong-learning/issues/15) の[対リーチ共通現物フラグの比較](docs/genbutsu-comparison.md)（v1 と、共通現物フラグを1特徴加えた v2 の比較。TRAINでのLOGO関門を通った場合だけ開発用VALIDATIONを使う）は、同じく `python -B -m unittest -v scripts.test_compare_genbutsu` で試験する。v2 はオフラインの比較専用で、対局経路（`DiscardPolicy` / `WorkerPolicy`）は v1 のまま。
+
 ## 変更の検査
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。

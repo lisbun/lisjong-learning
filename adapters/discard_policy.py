@@ -16,6 +16,7 @@ from lisjong.policy_contract import (
     RiichiState,
     Tile,
     TileCategory,
+    TileType,
     execute_policy,
 )
 
@@ -81,6 +82,64 @@ def training_row(d: DecisionContext, teacher: InternalAction) -> bytes | None:
         return None
     request, _ = _request(d)
     return f"T1 {_action(teacher)} ".encode("ascii") + request
+
+
+@dataclass(frozen=True, slots=True)
+class Version:
+    """One worker protocol version. Rows, requests and models never cross versions."""
+
+    label: bytes
+    request: bytes
+    model: bytes
+    fit_command: str
+
+
+V1 = Version(b"T1 ", b"D1 ", b"discard-linear-v1 ", "fit")
+# Issue #15: v1 plus one riichi genbutsu flag. Offline comparison only; DiscardPolicy
+# and WorkerPolicy (the play path) stay v1-only until a separate plan connects v2.
+V2 = Version(b"T2 ", b"D2 ", b"discard-linear-v2 ", "fit-v2")
+
+
+def _kind(tile_type: TileType) -> int:
+    """Base tile kind 0..33 (red fives fold into their five), as the worker's kind()."""
+    return _tile(Tile(tile_type))
+
+
+def genbutsu_kinds(d: DecisionContext) -> frozenset[int]:
+    """Base kinds in the river of every other player who declared riichi.
+
+    The same set as #12 stage C: `derive_riichi_safe_tiles` river tiles only (called
+    and declaration discards included). Tiles passed after a riichi are left out: the
+    furiten / fixed-wait assumption is unconfirmed for RiichiLab. Empty when nobody else
+    declared riichi. Public information of this seat's own discard decision only.
+    """
+    # Imported here: the v1 play path keeps its import surface unchanged.
+    from lisjong.belief.riichi_safe_tiles import derive_riichi_safe_tiles
+
+    riichi = derive_riichi_safe_tiles(d.input).by_riichi_player
+    if not riichi:
+        return frozenset()
+    common = frozenset.intersection(*(p.river_tile_types for p in riichi))
+    return frozenset(map(_kind, common))
+
+
+def request_v2(d: DecisionContext) -> tuple[bytes, dict[int, DiscardAction]]:
+    """The v1 request plus the genbutsu kinds (`-` if none). Model route only."""
+    if _route(d) is not Route.MODEL:
+        raise ValueError("v2 requests exist only on model-route decisions")
+    request, actions = _request(d)
+    safe = ",".join(map(str, sorted(genbutsu_kinds(d)))) or "-"
+    return V2.request + request[len(V1.request) : -1] + f" {safe}\n".encode(), actions
+
+
+def training_row_v2(d: DecisionContext, teacher: InternalAction) -> bytes | None:
+    """`T2` row from the same exact replay observation as `training_row`."""
+    if teacher not in d.legal_actions:
+        raise ValueError("teacher not in exact legal set")
+    if _route(d) is not Route.MODEL:
+        return None
+    request, _ = request_v2(d)
+    return V2.label + f"{_action(teacher)} ".encode("ascii") + request
 
 
 def parse_scores(line: bytes, action_ids) -> tuple[int, dict[int, float]]:

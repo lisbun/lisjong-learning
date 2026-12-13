@@ -15,7 +15,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from .discard_policy import DiscardPolicy, check_model
+from .discard_policy import V1, V2, DiscardPolicy, Version, check_model
 
 MAX_RESPONSE = 8192
 
@@ -309,8 +309,12 @@ def fit_model(
     cpu_seconds: int | None = None,
     memory_bytes: int | None = None,
     usage: dict | None = None,
+    version: Version = V1,
 ) -> bytes:
     """Run `fit` once on the exact rows and return the new model bytes.
+
+    `version` selects the subcommand, row prefix and model header (default v1, the
+    initial-run contract). Rows of another version are refused before any process.
 
     If `usage` is a dict, it receives the child's CPU seconds and peak RSS
     (see usage_summary), also when the fit fails or is stopped.
@@ -322,8 +326,10 @@ def fit_model(
     path = Path(path)
     if not rows or timeout <= 0:
         raise ValueError("training rows and a positive timeout are required")
-    if any(not r.startswith(b"T1 ") or not r.endswith(b"\n") for r in rows):
-        raise ValueError("training rows must be newline-terminated T1 rows")
+    if version not in (V1, V2):
+        raise ValueError("unknown worker protocol version")
+    if any(not r.startswith(version.label) or not r.endswith(b"\n") for r in rows):
+        raise ValueError("training rows must be newline-terminated rows of the version")
     if path.exists():
         raise FileExistsError("model path already exists")
     limited = _limits_supported(cpu_seconds, memory_bytes)
@@ -333,7 +339,7 @@ def fit_model(
     ):
         staged = Path(private, "model")
         proc = subprocess.Popen(
-            [*worker, "fit", os.fspath(staged), str(len(rows))],
+            [*worker, version.fit_command, os.fspath(staged), str(len(rows))],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=stderr,
@@ -372,7 +378,7 @@ def fit_model(
         if not staged.is_file():
             raise WorkerError("fit exited cleanly without a model")
         model = staged.read_bytes()
-        if model.count(b"\n") != 1 or not model.startswith(b"discard-linear-v1 "):
+        if model.count(b"\n") != 1 or not model.startswith(version.model):
             raise WorkerError("fit produced an unexpected model encoding")
         os.link(staged, path)  # fails if path exists; never overwrites
     return model
