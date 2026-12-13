@@ -56,9 +56,11 @@ Python環境は本リポジトリでは作らず、ArenaのvenvでArenaのpinと
 | 上限 | 全体wall 30分、教師行は各分割2万行以下、`fit` はwall 60秒・CPU 60秒・address space 1 GiB、採点の1応答5秒、ホストpeak RSS 4 GiB、開始時の空き容量1 GiB以上、実行ディレクトリ64 MiB以下。全体wallとホストRSSは対局・行・段階の区切りで検査するため、1回のreplay中は止められない。外側の上限（例: `systemd-run --user --scope -p MemoryMax=4G timeout -s INT -k 60 2100 …`）の下で実行する。時間は内部の30分より長くして内部の停止を先に働かせ、SIGINTで止める |
 | AWS・課金 | なし |
 
-**停止条件**（停止したrunは再開しない。追加取得・入替・再分割・条件変更で補わない）: 件数が10でない、manifestの未知項目・重複・型や版の不一致、新条件前の終了時刻、対局ID・内容hashの重複、内容hashと取得物の不一致、replayの失敗・unsupported・観測と確定行の不一致、空の分割、教師行の上限超過、workerの異常・期限超過・不正応答、上記の資源上限超過、未commitの変更、固定値と異なる計画（実データrunでは不可）。入力・出力先・空き容量・作業treeの事前検査で拒否した場合は何も作らず、例外を記録とする。実行ディレクトリの作成後は、どの例外でも `run.json` に `stopped`・理由・それまでの資源を残す（SIGINTによる中断は `interrupted`）。SIGTERM・SIGKILL・OOMで外部から止められると `run.json` は残らず `verify` も通らない。その場合も停止として扱い、外側の終了状態を記録する。
+**停止条件**（停止したrunは再開しない。追加取得・入替・再分割・条件変更で補わない）: 件数が10でない、manifestの未知項目・重複・型や版の不一致、新条件前の終了日時・日付、対局ID・内容hashの重複、内容hashと取得物の不一致、replayの失敗・unsupported・観測と確定行の不一致、空の分割、教師行の上限超過、workerの異常・期限超過・不正応答、上記の資源上限超過、未commitの変更、固定値と異なる計画（実データrunでは不可）。入力・出力先・空き容量・作業treeの事前検査で拒否した場合は何も作らず、例外を記録とする。実行ディレクトリの作成後は、どの例外でも `run.json` に `stopped`・理由・それまでの資源を残す（SIGINTによる中断は `interrupted`）。SIGTERM・SIGKILL・OOMで外部から止められると `run.json` は残らず `verify` も通らない。その場合も停止として扱い、外側の終了状態を記録する。
 
-**来歴とmanifest**: 取得担当のホストが `lisjong-learning-game-manifest-v1` を作る。`data_kind`（`riichilab` / `synthetic`）、`source`（提供元・URL・ライセンスとそのURL・帰属表示・変更内容）、`replay`（RiichiEnv版、Arena・lisjongのcommit）、各対局の `game_id`、元データの `content_sha256`、`ended_at` / `acquired_at`（UTC）、`source_ref`、`game_mode`、全席の `teachers`（席とbot IDの対応）を持つ。未知の項目・値、取得時刻が終了時刻より前または未来のものは拒否する。`synthetic` は組込みの合成fixtureと完全に一致する場合だけ受け付ける。帰属表示は #86 の例に実際の変更内容を補って記載する。bot IDは教師選別にだけ使い、推論には渡さない。
+**来歴とmanifest**: 取得担当のホストは新規RiichiLab取得に `lisjong-learning-game-manifest-v2` を使う。既存の秒精度を必須とする `lisjong-learning-game-manifest-v1`（合成fixtureを含む）も従来の契約で検査する。`data_kind`（`riichilab` / `synthetic`）、`source`（提供元・URL・ライセンスとそのURL・帰属表示・変更内容）、`replay`（RiichiEnv版、Arena・lisjongのcommit）、各対局の `game_id`、元データの `content_sha256`、`ended_at` / `acquired_at`（UTC）、v2では `end_date_source`、`source_ref`、`game_mode`、全席の `teachers`（席とbot IDの対応）を持つ。未知の項目・値、取得時刻が確認済み終了日時の下限より前または未来のものは拒否する。`synthetic` は組込みの合成fixtureと完全に一致する場合だけ受け付ける。帰属表示は #86 の例に実際の変更内容を補って記載する。bot IDは教師選別にだけ使い、推論には渡さない。
+
+v2の `ended_at` は確認できたUTC終了日 `YYYY-MM-DD`、分精度 `YYYY-MM-DDTHH:MMZ`、秒精度 `YYYY-MM-DDTHH:MM:SSZ` のいずれか。推測した時刻を保存しない。`acquired_at` は従来通り実際のUTC秒。`end_date_source` は[公式発表 #286](https://github.com/smly/RiichiEnv/discussions/286) の終了UTC日付区分に従う `https://logs.riichi.dev/mjai-logs/YYYY/MM/DD/{game_id}.jsonl.gz` と日付・IDが完全一致すること。ホストは実際の正当な取得・原本hash・UUIDと出所を照合し、取得が終了後であることを確認する。URLの文字列検査だけでは取得や適格性を証明しない。`played_at` の意味が未確定なら終了時刻へ転用せず、元項目名と値を来歴資料に保持する。提供形式・実取得・モードの確認は別途必要。日付／分の下限は順序検査にだけ使い、実際の終了時刻として保存しない。旧条件の日付、日付・ID・URL不一致、未来の取得、未知schemaは拒否する。固定Plan fieldsとdigestは変更しない。
 
 **保存と再現**: 実行ディレクトリはGit作業領域の外に新規作成し（既存なら拒否）、`manifest.json`・`train.rows`・`validation.rows`・`model.txt`・`run.json` を置く。`run.json` には計画・manifest・各ファイル・workerバイナリ・adapters各ファイル・lisjong契約ツリーのSHA-256、commitとclean状態、rustc・Python・platform・libcを記録する。`verify` は記録済みのファイルとworkerのdigestを照合し、別の一時ディレクトリで再学習したモデルのbyte一致と評価値の完全一致を確認する。浮動小数点の `exp` はplatformのlibmに依存するため、byte一致の再現は同じバイナリ・同じ環境に限る。生ログ・教師行・モデル・実行結果はcommit・公開・添付しない（公開は別判断）。
 
@@ -72,7 +74,7 @@ Python環境は本リポジトリでは作らず、ArenaのvenvでArenaのpinと
 
 ## 3. 実行前に個別承認が必要な事項
 
-1. **取得**: [RiichiEnv Discussion #286](https://github.com/smly/RiichiEnv/discussions/286) の切替の実施と対象ログの実際の提供、取得経路（公式一括配布の有無）・頻度・負荷・キャッシュ方針、10対局の選定規則（内容を見る前に固定する。例: 指定UTC日付の提供一覧順で最初の `4p-red-half` 10件）。失敗時に入れ替えない。
+1. **取得**: 終了日時は上記の確認可能な精度でよい。[RiichiEnv Discussion #286](https://github.com/smly/RiichiEnv/discussions/286) の切替の実施と対象ログの実際の提供、取得経路（公式一括配布の有無）・頻度・負荷・キャッシュ方針、10対局の選定規則（内容を見る前に固定する。例: 指定UTC日付の提供一覧順で最初の `4p-red-half` 10件）。失敗時に入れ替えない。
 2. **再構築**: RiichiEnv 0.4.12 に対応したArenaのrevision（§4）と、その版で再構築すること。
 3. **実行**: 上記の固定値・停止条件（ちょうど10対局への厳格化を含む）、実行環境（Linux / WSL のPython 3.14、Arena環境、外側の上限、AWSなし）、Git外の保存先。
 4. **結果の扱い**: 成立性の確認に限り、強者模倣や棋力の結論に使わない。Learning Developmentの指定は別判断。

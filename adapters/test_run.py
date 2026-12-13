@@ -13,6 +13,7 @@ from pathlib import Path
 from adapters import synthetic
 from adapters.games import prepare_games
 from adapters.run import (
+    DATED_MANIFEST_SCHEMA,
     NEW_LICENSE_CUTOFF,
     PLAN,
     RIICHILAB_SOURCE,
@@ -259,6 +260,70 @@ class ManifestTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             require_content(game, b"other bytes")
+
+    def test_dated_manifest_preserves_available_precision(self):
+        m = riichilab()
+        m["schema"] = DATED_MANIFEST_SCHEMA
+        for i, e in enumerate(m["games"]):
+            e["ended_at"] = (
+                "2026-12-13",
+                "2026-12-13T00:00Z",
+                "2026-12-13T00:00:00Z",
+            )[i % 3]
+            e["end_date_source"] = (
+                f"https://logs.riichi.dev/mjai-logs/2026/12/13/{e['game_id']}.jsonl.gz"
+            )
+        kind, games = load_manifest(encode(m), now=NOW)
+        self.assertEqual((kind, len(games)), ("riichilab", 10))
+        self.assertEqual(games, load_manifest(encode(riichilab()), now=NOW)[1])
+        # The manifest bytes retain the reported precision.
+        self.assertEqual(m["games"][0]["ended_at"], "2026-12-13")
+
+    def test_dated_manifest_fail_closed(self):
+        def dated(**changes):
+            m = riichilab()
+            m["schema"] = DATED_MANIFEST_SCHEMA
+            for e in m["games"]:
+                e["ended_at"] = "2026-12-13"
+                e["end_date_source"] = (
+                    f"https://logs.riichi.dev/mjai-logs/2026/12/13/{e['game_id']}.jsonl.gz"
+                )
+            m["games"][0].update(changes)
+            return m
+
+        e = dated()["games"][0]
+        url = e["end_date_source"]
+        cases = [
+            dated(ended_at="2026-12-12", end_date_source=url.replace("/13/", "/12/")),
+            dated(ended_at="2026-12-14", end_date_source=url.replace("/13/", "/14/")),
+            dated(
+                ended_at="2026-02-30",
+                end_date_source=url.replace("/12/13/", "/02/30/"),
+            ),
+            dated(ended_at="2026-12-13T00:01Z"),
+            dated(ended_at="2026-12-13T00:00"),
+            dated(ended_at="2026-12-13T00:00:00+09:00"),
+            dated(ended_at=None),
+            dated(end_date_source=url.replace("/13/", "/12/")),
+            dated(end_date_source=url.replace(e["game_id"], "another-id")),
+            dated(end_date_source=url.replace("logs.riichi.dev", "example.org")),
+            dated(end_date_source=url + "?download=1"),
+            dated(acquired_at="2026-12-12T23:59:59Z"),
+            dated(acquired_at="2026-12-15T00:00:00Z"),
+        ]
+        missing = dated()
+        del missing["games"][0]["end_date_source"]
+        cases.append(missing)
+        v1 = riichilab()
+        v1["games"][0]["ended_at"] = "2026-12-13"
+        cases.append(v1)
+        for m in cases:
+            with self.subTest(m=m["games"][0]), self.assertRaises(ValueError):
+                load_manifest(encode(m), now=NOW)
+        with self.assertRaises(ValueError):
+            load_manifest(encode(manifest(schema=DATED_MANIFEST_SCHEMA)), now=NOW)
+        with self.assertRaises(ValueError):
+            load_manifest(encode(manifest(schema="lisjong-learning-game-manifest-v3")), now=NOW)
 
     def test_fail_closed(self):
         def game(**changes):

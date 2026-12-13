@@ -33,6 +33,7 @@ from .worker import ScoreProcess, WorkerError, fit_model
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_SCHEMA = "lisjong-learning-game-manifest-v1"
+DATED_MANIFEST_SCHEMA = "lisjong-learning-game-manifest-v2"
 RUN_SCHEMA = "lisjong-learning-discard-run-v1"
 NEW_LICENSE_CUTOFF = "2026-12-13T00:00:00Z"  # Project #86: game end time, UTC
 RIICHILAB_SOURCE = {
@@ -47,6 +48,8 @@ _SYNTHETIC_SOURCE = {
 }
 FILES = ("manifest.json", "train.rows", "validation.rows", "model.txt")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_END_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_END_MINUTE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z")
 _GAME_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _REVISION = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -125,6 +128,26 @@ def _time(value) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
+def _end_lower_bound(value, game_id: str, evidence_url) -> datetime:
+    """Check declared UTC precision and the official end-date path.
+
+    This is an interval's lower bound for ordering checks, not an inferred
+    end time. The host must establish the evidence against the actual download.
+    """
+    if type(value) is str and _END_DATE.fullmatch(value):
+        lower = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    elif type(value) is str and _END_MINUTE.fullmatch(value):
+        lower = datetime.strptime(value, "%Y-%m-%dT%H:%MZ").replace(tzinfo=UTC)
+    else:
+        lower = _time(value)
+    expected = (
+        f"https://logs.riichi.dev/mjai-logs/{lower:%Y/%m/%d}/{game_id}.jsonl.gz"
+    )
+    if type(evidence_url) is not str or evidence_url != expected:
+        raise ValueError("end-date evidence URL differs from the UTC date or game ID")
+    return lower
+
+
 def load_manifest(
     data: bytes, plan: Plan = PLAN, *, now: datetime | None = None
 ) -> tuple[str, tuple[Game, ...]]:
@@ -137,9 +160,13 @@ def load_manifest(
         ("schema", "data_kind", "source", "replay", "games"),
         "manifest",
     )
-    if m["schema"] != MANIFEST_SCHEMA:
+    schema = m["schema"]
+    if schema not in (MANIFEST_SCHEMA, DATED_MANIFEST_SCHEMA):
         raise ValueError("unknown manifest schema")
     kind = m["data_kind"]
+    dated = schema == DATED_MANIFEST_SCHEMA
+    if dated and kind != "riichilab":
+        raise ValueError("dated manifest is only for RiichiLab")
     source = _exact(
         m["source"], (*RIICHILAB_SOURCE, "attribution", "changes"), "source"
     )
@@ -177,6 +204,7 @@ def load_manifest(
                 "source_ref",
                 "game_mode",
                 "teachers",
+                *(("end_date_source",) if dated else ()),
             ),
             "game",
         )
@@ -186,7 +214,12 @@ def load_manifest(
             e["content_sha256"]
         ):
             raise ValueError("content digest must be lowercase SHA-256 hex")
-        ended, acquired = _time(e["ended_at"]), _time(e["acquired_at"])
+        ended = (
+            _end_lower_bound(e["ended_at"], e["game_id"], e["end_date_source"])
+            if dated
+            else _time(e["ended_at"])
+        )
+        acquired = _time(e["acquired_at"])
         if kind == "riichilab" and not cutoff <= ended <= acquired <= now:
             raise ValueError("game end and acquisition times are out of order")
         _text(e["source_ref"])
