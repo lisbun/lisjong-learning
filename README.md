@@ -62,6 +62,8 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [Issue #19](https://github.com/lisbun/lisjong-learning/issues/19) の[同一Gの局所特徴版C0と意味特徴版C2のBC比較](docs/monzen-bc-comparison.md)は、`cargo test --locked`、`python -B -m unittest -v adapters.test_semantic_features adapters.test_process` と、Arena `265ce05` の `tests` をPYTHONPATHに加えた `python -B -m unittest -v scripts.test_compare_semantic` で試験する。C0/C2 はオフラインの比較専用で、対局経路には接続していない。
 
+[Issue #22](https://github.com/lisbun/lisjong-learning/issues/22) の[一人麻雀による門前手組みの最小評価のLearning側](docs/one-player.md)（C2・C0・Eの3方策、共通出口方策X、G判定の解析記録、実行host向けの [host_one_player.py](adapters/host_one_player.py)）は、`cargo build --locked` の後に `python -B -m unittest -v adapters.test_one_player` で試験する。一人麻雀の実行・採点・集計は Arena #637 が持ち、実モデルでの評価はまだ行っていない。
+
 ## 変更の検査
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。
