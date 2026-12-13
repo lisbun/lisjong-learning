@@ -373,6 +373,14 @@ class DiagnoseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             diagnose(self.source, self.out, WORKER, self.config)
 
+    def test_output_limit_is_a_stop(self):
+        config = replace(self.config, limits=Limits(max_output_bytes=100))
+        with self.assertRaises(Stop):
+            diagnose(self.source, self.out, WORKER, config)
+        result = json.loads((self.out / "result.json").read_bytes())
+        self.assertEqual(result["status"], "stopped")
+        self.assertEqual(result["stop_reason"], "Stop: output too large")
+
     def test_failure_after_start_is_recorded_as_stopped(self):
         calls = []
 

@@ -502,6 +502,8 @@ def diagnose(run_dir: Path, out: Path, worker, config: Config = CONFIG) -> dict:
             result |= {"status": "stopped", "stop_reason": "Stop: output too large"}
             data = json.dumps(result, indent=2, sort_keys=True).encode()
         _create(out / "result.json", data)
+    if result["status"] != "completed":  # e.g. the output limit: still a stop
+        raise Stop(result["stop_reason"])
     return result
 
 

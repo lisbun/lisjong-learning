@@ -35,7 +35,7 @@
 | 項目 | 固定値 |
 | --- | --- |
 | 入力identity | #1の記録値: `run.json`、`manifest.json`、`train.rows`、`model.txt`、workerバイナリ、計画のSHA-256。`run.json` の記録・計画とも一致すること。`run.json` に記録したlisjong契約ツリーのdigestが実行環境と一致すること |
-| 向聴計算 | lisjong `c0bf758` の `structural_efficiency.py` と `hand_evaluation` の `*.py` ツリーのSHA-256、native API 3。native moduleのSHA-256と `SOURCE_REVISION` は記録のみ |
+| 向聴計算 | lisjong `c0bf758` の `structural_efficiency.py` と `hand_evaluation` の `*.py` ツリーのSHA-256、native API 3。向聴の数値計算はnative拡張が行うが、そのbuildの事前の期待値がないため、native moduleのSHA-256と `SOURCE_REVISION` は記録のみ（照合は実行後に#1の環境記録と行い、事前には強制しない） |
 | 対局境界 | `run.json` の対局順・分割が manifest の `discard-split-v1` と一致し、TRAINが8対局・計3,536行、`train.rows` のサイズが記録と一致 |
 | 上限 | 全体wall 600秒、ホストpeak RSS 2 GiB（行ごとに検査）、workerの1応答5秒、出力1 MiB |
 | 出力 | Git作業領域外の新規ディレクトリに `result.json` だけ。上書きしない |
