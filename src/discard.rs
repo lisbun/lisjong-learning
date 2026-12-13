@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind::InvalidData};
 
 type Result<T> = io::Result<T>;
 
-fn invalid() -> io::Error {
+pub(crate) fn invalid() -> io::Error {
     io::Error::new(InvalidData, "invalid discard decision, label or model")
 }
 
@@ -20,7 +20,7 @@ fn number(s: &str) -> Result<u8> {
     s.parse().map_err(|_| invalid())
 }
 
-fn list(s: &str) -> Result<Vec<u8>> {
+pub(crate) fn list(s: &str) -> Result<Vec<u8>> {
     s.split(',').map(number).collect()
 }
 
@@ -41,7 +41,7 @@ pub(crate) trait Format: Sized {
 }
 
 // The caller supplies the exact legal subset. Never synthesize a missing action.
-fn shape_candidates(draw: &str, hand: &str, legal: &str) -> Result<Vec<(u8, [f64; 8])>> {
+pub(crate) fn shape_candidates(draw: &str, hand: &str, legal: &str) -> Result<Vec<(u8, [f64; 8])>> {
     let draw = number(draw)?;
     let hand = list(hand)?;
     let mut actions = list(legal)?;

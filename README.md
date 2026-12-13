@@ -60,6 +60,8 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [Issue #17](https://github.com/lisbun/lisjong-learning/issues/17) の[門前手組みの適用条件 G-v1 と既存TRAINの診断](docs/monzen-gate.md)は、`python -B -m unittest -v adapters.test_monzen_gate` と、Arena `265ce05` の `tests` をPYTHONPATHに加えた `python -B -m unittest -v scripts.test_diagnose_monzen` で試験する。G-v1 はまだ対局経路に接続していない。
 
+[Issue #19](https://github.com/lisbun/lisjong-learning/issues/19) の[同一Gの局所特徴版C0と意味特徴版C2のBC比較](docs/monzen-bc-comparison.md)は、`cargo test --locked`、`python -B -m unittest -v adapters.test_semantic_features adapters.test_process` と、Arena `265ce05` の `tests` をPYTHONPATHに加えた `python -B -m unittest -v scripts.test_compare_semantic` で試験する。C0/C2 はオフラインの比較専用で、対局経路には接続していない。
+
 ## 変更の検査
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。

@@ -23,10 +23,16 @@ from lisjong.policy_contract import (
 )
 
 from adapters import host, synthetic
-from adapters.discard_policy import V1, V2, Route, _route
+from adapters.discard_policy import C0, C2, V1, V2, Route, _route
 from adapters.games import prepare_games
 from adapters.test_discard import MODEL, context
-from adapters.worker import ScoreProcess, WorkerError, WorkerPolicy, fit_model
+from adapters.worker import (
+    ScoreProcess,
+    WorkerError,
+    WorkerPolicy,
+    fit_model,
+    parse_fit_record,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(
@@ -307,6 +313,86 @@ class RealWorkerTests(unittest.TestCase):
             self.assertEqual(list(self.dir.iterdir()), [])
         with self.assertRaises(ValueError):
             self.fit([b"D1 4 4,27 9,54\n"])
+
+    def test_batch_fits_report_and_nest_with_zero_semantic_columns(self):
+        # Issue #19: C0 reads v1 rows; C2 with all-zero columns must reproduce C0.
+        v1_rows = [e.row for e in partition().train]
+
+        def zero(row):
+            label, request = row[3:-1].split(b" ", 1)
+            fields = request.split(b" ")
+            ids = sorted(int(v) for v in fields[3].split(b","))
+            legal = b",".join(b"%d" % i for i in ids)
+            columns = b" ".join(b"%d:" % i + b",".join([b"0"] * 11) for i in ids)
+            body = b" ".join([b"D3", fields[1], fields[2], legal, columns])
+            return b"T3 " + label + b" " + body + b"\n"
+
+        c2_rows = [zero(r) for r in v1_rows]
+        stats0, stats2 = {}, {}
+        c0 = fit_model(
+            WORKER, v1_rows, self.dir / "c0", timeout=30, version=C0, stats=stats0
+        )
+        c2 = fit_model(
+            WORKER, c2_rows, self.dir / "c2", timeout=30, version=C2, stats=stats2
+        )
+        self.assertTrue(c0.startswith(b"discard-batch-local-v1 "))
+        self.assertTrue(c2.endswith(b" 0" * 11 + b"\n"))
+        for stats in (stats0, stats2):
+            self.assertEqual(
+                set(stats), {"iterations", "backtracks", "objective", "max_gradient"}
+            )
+            self.assertLessEqual(stats["max_gradient"], 1e-9)
+            self.assertGreater(stats["iterations"], 0)
+        self.assertAlmostEqual(stats0["objective"], stats2["objective"], delta=1e-12)
+        for rows, version in ((c2_rows, C0), (v1_rows, C2)):
+            with self.assertRaises(ValueError):
+                fit_model(WORKER, rows, self.dir / "x", timeout=30, version=version)
+        self.assertFalse((self.dir / "x").exists())
+        with self.assertRaises(FileExistsError):
+            fit_model(WORKER, v1_rows, self.dir / "c0", timeout=30, version=C0)
+        # Each model scores only its own request version, with the same choices.
+        choices = []
+        for model, rows in ((c0, v1_rows), (c2, c2_rows)):
+            with ScoreProcess(WORKER, timeout=5) as proc:
+                proc.write(model)
+                proc.flush()
+                self.assertEqual(proc.readline(16), b"READY1\n")
+                for row in rows[:5]:
+                    proc.write(row.split(b" ", 2)[2])
+                    proc.flush()
+                    choices.append(proc.readline(8192).split(b" ")[1])
+        self.assertEqual(choices[:5], choices[5:])
+        with ScoreProcess(WORKER, timeout=5) as proc:
+            proc.write(c2)
+            proc.flush()
+            self.assertEqual(proc.readline(16), b"READY1\n")
+            proc.write(v1_rows[0].split(b" ", 2)[2])
+            proc.flush()
+            with self.assertRaises(WorkerError):
+                proc.readline(8192)
+        assert_no_children(self)
+
+    def test_fit_record_is_exact(self):
+        good = b"FIT1 iterations=4 backtracks=0 objective=0.5 max_gradient=1e-12\n"
+        self.assertEqual(
+            parse_fit_record(good),
+            {"iterations": 4, "backtracks": 0, "objective": 0.5, "max_gradient": 1e-12},
+        )
+        for bad in (
+            b"",
+            good[:-1],
+            good + good,
+            good.replace(b"FIT1", b"FIT2"),
+            good.replace(b"iterations=4", b"iterations=04"),
+            good.replace(b"iterations=4", b"iterations=-4"),
+            good.replace(b"objective=0.5", b"objective=nan"),
+            good.replace(b"max_gradient=1e-12", b"max_gradient=inf"),
+            good.replace(b"backtracks", b"halvings"),
+            good.replace(b" max", b" extra=1 max"),
+            good.replace(b"objective=", b"objective"),
+        ):
+            with self.assertRaises(WorkerError, msg=bad):
+                parse_fit_record(bad)
 
     def test_v2_fit_is_separate_and_v1_rows_reproduce_v1_weights(self):
         part = partition()
