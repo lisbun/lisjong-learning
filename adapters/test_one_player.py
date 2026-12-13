@@ -16,8 +16,10 @@ from lisjong.policy_contract import (
     Discard,
     DiscardAction,
     KyuushuKyuuhaiAction,
+    MeldKind,
     PassAction,
     PolicyInput,
+    PublicMeld,
     RiichiAction,
     RiichiState,
     Seat,
@@ -291,10 +293,20 @@ class ArmTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             op.GateSummary("parent")
 
-    def test_a_turn_without_a_drawn_tile_is_refused(self):
-        hand = [tile(k) for k in FAR]
-        d = synthetic.context(S0, hand, None, synthetic.discards(S0, hand, None))
-        with self.assertRaises(ValueError):
+    def test_a_turn_with_a_meld_is_refused(self):
+        # X can answer it (G-v1 sends it out as meld_or_kan); the arm then refuses.
+        drawn = tile(30)
+        hand = [tile(k) for k in FAR[:10]] + [drawn]
+        d = synthetic.context(S0, hand, drawn, synthetic.discards(S0, hand, drawn))
+        kan = PublicMeld(MeldKind.ANKAN, (tile(32),) * 4, None, None)
+        players = list(d.input.players)
+        players[0] = replace(players[0], melds=(kan,))
+        i = d.input
+        d = replace(
+            d, input=PolicyInput(i.self_seat, i.round, tuple(players), i.own_hand)
+        )
+        self.assertIsInstance(op.ExitPolicy().choose_action(d), DiscardAction)
+        with self.assertRaisesRegex(ValueError, "drawn tile and no melds"):
             op.create_arm("E").choose_action_with_analysis(d)
 
     def test_same_arm_twice_is_identical(self):
