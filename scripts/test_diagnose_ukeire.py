@@ -540,6 +540,31 @@ class FixtureRunTests(unittest.TestCase):
                 self.diagnose(config)
             self.assertFalse(self.out.exists())
 
+    def test_arena_module_must_be_tracked_in_its_checkout(self):
+        self.assertIn(
+            "arena_revision", uk._check_environment(self.config, materialization)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git = ("git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t")
+            tracked = repo / "src/pkg/materialization.py"
+            installed = repo / ".venv/lib/pkg/materialization.py"
+            for path in (tracked, installed):
+                path.parent.mkdir(parents=True)
+                path.write_text("")
+            (repo / ".gitignore").write_text(".venv/\n")
+            subprocess.run((*git, "init", "-q"), check=True)
+            subprocess.run((*git, "add", "."), check=True)
+            subprocess.run((*git, "commit", "-qm", "x"), check=True)
+            head = subprocess.check_output((*git, "rev-parse", "HEAD"), text=True)
+            config = replace(
+                self.config,
+                expected=replace(self.config.expected, arena_revision=head.strip()),
+            )
+            uk._check_environment(config, NS(__file__=str(tracked)))
+            with self.assertRaisesRegex(Stop, "not the clean"):
+                uk._check_environment(config, NS(__file__=str(installed)))
+
     def test_fixed_config_refuses_other_inputs(self):
         with patch.object(uk, "CONFIG", Config()), self.assertRaises(Stop):
             self.diagnose()

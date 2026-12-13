@@ -422,9 +422,16 @@ def _git(repo: Path, *args) -> str:
 
 def _check_environment(config: Config, materialization) -> dict:
     exp = config.expected
-    arena = Path(materialization.__file__).resolve().parents[3]
-    if _git(arena, "rev-parse", "HEAD") != exp.arena_revision or _git(
-        arena, "status", "--porcelain"
+    module = Path(materialization.__file__).resolve()
+    arena = Path(_git(module.parent, "rev-parse", "--show-toplevel")).resolve()
+    if not module.is_relative_to(arena):
+        raise Stop("Arena materializer is outside its checkout")
+    relative = module.relative_to(arena).as_posix()
+    # A tracked path: not a copy installed into an ignored venv inside the checkout.
+    if (
+        _git(arena, "ls-files", "--", relative) != relative
+        or _git(arena, "rev-parse", "HEAD") != exp.arena_revision
+        or _git(arena, "status", "--porcelain")
     ):
         raise Stop("Arena checkout is not the clean pinned revision")
     if version("riichienv") != exp.riichienv:
