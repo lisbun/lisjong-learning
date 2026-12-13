@@ -93,6 +93,19 @@ impl Format for V1 {
     }
 }
 
+impl<const N: usize> Decision<N> {
+    /// `F1` and each candidate's `action:f1,..,fN`, ascending action IDs (Issue #17
+    /// diagnosis). The exact vectors the model scores; no label, no model.
+    pub(crate) fn describe(&self) -> String {
+        let fields: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|(id, x)| format!("{id}:{}", x.map(|f| f.to_string()).join(",")))
+            .collect();
+        format!("F1 {}", fields.join(" "))
+    }
+}
+
 // Base tile kinds 0..=33 found in every riichi player's river: ascending, unique and in
 // canonical decimal, or `-` for none. The host derives it from public rivers only.
 fn safe_kinds(field: &str) -> Result<[bool; 34]> {

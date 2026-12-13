@@ -51,6 +51,8 @@ class Observed:
         return execute_policy_with_trace(self.policy, decision, self.sink)
 ```
 
+`lisjong-learning features` は診断専用（[Issue #17](monzen-gate.md)）。`D1` 要求だけを読み、各要求に `F1` と行動ID昇順の `行動ID:8特徴のCSV` を1行返す。モデル・ラベルは受け取らず、`fit`・`score` の契約は変えない。
+
 [Issue #15](https://github.com/lisbun/lisjong-learning/issues/15) の v2（`D2`/`T2`/`discard-linear-v2`/`fit-v2`）は、この v1 の契約を変えない別の版として追加した。定義と比較は [genbutsu-comparison.md](genbutsu-comparison.md) を参照する。v1 のモデルは v2 の要求を、v2 のモデルは v1 の要求を拒否する。
 
 ## 合成テスト
