@@ -12,11 +12,12 @@ RiichiLabの公開牌譜から学習し、強さと人間にとって有用な�
 - 待ち・手牌・山・放銃・和了・局収支・半荘価値等の解析は段階的に検討する。全能力の完成を最初の対局の前提にしない。
 - モデル・MLフレームワーク・共有Encoder・探索方式・crate分割は固定しない。
 
-## 最初のMVP（開発中）
+## 最初のMVP（2026-12-13 完走）
 
-少量の利用条件確認済みRiichiLab牌譜から通常打牌を学習し、合法候補のスコアに基づいて打牌を選び、既存の対局環境で半荘を完走できるAIを第一候補とする。未学習の行動は当面、既存の規則等で補完する。候補別スコアを確認できるようにし、小規模な開発評価で次の改善を決める。
+[MVP #1](https://github.com/lisbun/lisjong-learning/issues/1) で、RiichiLabの実牌譜から通常打牌を模倣学習し、保存したモデルをArenaに接続した。対象外の判断は親Policy `placement-aware-speed-call` に委ねる。
 
-具体的な教師・データ規模・学習方式・接続方法・実行条件はMVPのIssueで判断する。
+- [初回学習](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7663333518)では、固定10対局すべてを再構築。TRAIN 8対局・3,536行、VALIDATION 2対局・817行で、再学習したモデルと評価値の一致を確認した。
+- [D18結果](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7664092295)（[訂正](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7664125490)を適用）では18半荘・205局を完走し、verify成功。モデル経由はA席の4,516/9,030判断で、そのうち2,751件が親と異なった。3ブロックのDEVELOPMENT結果は改善仮説を選ぶために使い、正式な棋力判定には使わない。
 
 ## 関連リポジトリ
 
@@ -34,11 +35,11 @@ RiichiLabの公開牌譜から学習し、強さと人間にとって有用な�
 - **Learning Development** は未指定。指定・更新・切り戻しはAIが担い、ここに根拠・理由・exact revision、親Policy・設定・教師・データ・モデルdigest等の来歴、未確認・不通過・判定不能の別と該当Issue / PRを残す。Hybridでは親の強さと学習による追加利益を分ける。
 - 固定baselineは長期比較用、稼働版は個別承認したdeployment。Overallや自動昇格は運用しない。重要な棋力判断には適合する独立正式評価が必要。Stable変更・学習・実戦の承認は独立して扱う。
 
-[MVP #1](https://github.com/lisbun/lisjong-learning/issues/1)の設計は文書整合と並行できる。新規取得はHOLD。実際のライセンス切替、終了時刻、帰属、取得負荷、版別再構築、利用範囲と実行承認を先に確認する。旧ログ・bot・weightへ新条件を広げない。
+初回の実行承認は当該計画に限る。追加の取得・再学習・対局は別途承認を要する。旧ログ・bot・weightへ新条件を広げない。
 
-## 現在の状態
+## 実装と検査
 
-[通常打牌モデル v1](docs/discard-v1.md) は、合法候補内での模倣学習・保存・再読込・候補別採点を行う。Rust stable / Edition 2024、外部crate依存なし。既存のArena環境向けに、対局単位の分割・教師行への変換・親Policyへの委譲・判断記録・Rust workerの起動と停止に使えるPythonアダプターと、初回学習の実行スクリプトを用意した（[実行準備](docs/initial-run.md)）。PythonとRustの実プロセス結合、合成10対局での学習・保存・再読込・評価・再現確認まで検証済み。Arenaからは公開interface [host.py](adapters/host.py) だけを読み、Arenaの入口（[#630](https://github.com/lisbun/lisjong-arena/issues/630)、[PR #631](https://github.com/lisbun/lisjong-arena/pull/631)）で合成モデルの半荘完走を確認し、承認を受けて開発seed 472000の合成モデルR0（6半荘）まで完走した。Linux / WSL2の環境構築は[実行準備](docs/initial-run.md)§1。実牌譜の取得と版別replay、実データでの学習、学習モデルでの開発比較（D18）は未実施で、それぞれ個別承認を要する。
+[通常打牌モデル v1](docs/discard-v1.md) はRustの線形モデル（stable / Edition 2024、外部crate依存なし）。Pythonアダプターが対局単位の分割、教師行への変換、親Policyへの委譲、判断記録とworkerの管理を担う。Arenaとの接点は [host.py](adapters/host.py)。[実行記録と手順](docs/initial-run.md)にWSL2環境・固定計画・検証範囲をまとめた。判断時のtraceで候補別の模倣スコアと選択を確認できる。D18の保存集計から個別の候補別スコアは復元できない。
 
 ```sh
 cargo fmt --check
