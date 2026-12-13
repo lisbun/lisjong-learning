@@ -1,6 +1,6 @@
 # 初回学習・半荘接続の実行準備
 
-[MVP #1](https://github.com/lisbun/lisjong-learning/issues/1) の通常打牌モデル v1（[契約](discard-v1.md)）を、実牌譜が使えるようになった時点で最小の追加作業で学習・推論・対局へ進めるための準備。**本書は実行承認ではない。** ここまでの検証は合成fixtureだけで、実牌譜の取得・読込、実データでの学習、対局、seed操作、課金は行っていない。
+[MVP #1](https://github.com/lisbun/lisjong-learning/issues/1) の通常打牌モデル v1（[契約](discard-v1.md)）を、実牌譜が使えるようになった時点で最小の追加作業で学習・推論・対局へ進めるための準備。**本書は実行承認ではない。** [先行1件](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7663043177) は形式確認と保存まで。実データ学習や新規対局は別途承認を要する。
 
 ## 1. 構成と検証範囲
 
@@ -25,7 +25,7 @@ python -B -m adapters.run verify /outside/git/rehearsal --worker target/release/
 
 Python環境は本リポジトリでは作らず、ArenaのvenvでArenaのpinと同じlisjongを使う。venv・native wheel・
 合成モデルまでの手順は[Arenaの文書](https://github.com/lisbun/lisjong-arena/blob/main/docs/learning-discard-development.md)の
-「ローカル環境の構築（Linux / WSL2）」にまとめた（R0はLinux containerで実施。**WSL2上での構築・実行は未確認**）。
+「ローカル環境の構築（Linux / WSL2）」にまとめた（R0はLinux containerで実施。[WSL2構築・合成検証報告](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7662772757)あり）。
 本リポジトリ側の要点:
 
 - Rustはrustupのstable（`rust-toolchain.toml`、Edition 2024）。C linker（Ubuntuでは`build-essential`）が要る。
@@ -79,15 +79,47 @@ v2の `ended_at` は確認できたUTC終了日 `YYYY-MM-DD`、分精度 `YYYY-M
 3. **実行**: 上記の固定値・停止条件（ちょうど10対局への厳格化を含む）、実行環境（Linux / WSL のPython 3.14、Arena環境、外側の上限、AWSなし）、Git外の保存先。
 4. **結果の扱い**: 成立性の確認に限り、強者模倣や棋力の結論に使わない。Learning Developmentの指定は別判断。
 
-## 4. RiichiEnv 0.4.12 対応への依存と残作業
+## 4. RiichiEnv 0.4.12 と初回専用ホスト
 
-0.4.12の互換性検証・対応（三家和の流局表現、槍槓・暗槓国士の応答、`game_uuid`、流局reason・actor、合法手target、連続槓のドラ順、`drawn_tile` の観測修正等）は別担当（Astra）の作業であり、ここでは重複して行わない。Learning側が必要とする接続条件は次のとおり。
+[Arena #628](https://github.com/lisbun/lisjong-arena/issues/628) の互換性対応を使う。Learning側の接続条件は次のとおり。
 
-- 対応済みArenaの `materialize_game(events, game_id=, target_seats=, game_mode="4p-red-half", decision_observer=)` が、現在の [Arenaの確認版](https://github.com/lisbun/lisjong-arena/blob/2519dc6ed74e46a1b07e5f5da893db69a12bc91f/src/lisjong_arena/riichilab_source_pilot/materialization.py#L1197) と同じ意味の `GameMaterialization`（`supported`・`unsupported_reason`・`rows`・`forced_rows`・`unresolved_reasons`）と、未解決を除き強制手を含む全教師席判断の `MaterializationDecisionObservation`（`game_id`・`actor_seat`・`bot_id`・`decision_kind`・`decision`・`teacher_action`・`legal_action_count`・`is_riichi_declared`）を確定行と同じ順で返すこと。名前・意味が変わる場合は [games.py](../adapters/games.py) の照合を更新してから実行する。
+- 対応済みArenaの `materialize_game(events, game_id=, target_seats=, game_mode="4p-red-half", decision_observer=)` が、現在の [Arenaの確認版](https://github.com/lisbun/lisjong-arena/blob/265ce0576af423e9a9c8a3cd555a006b9cc10488/src/lisjong_arena/riichilab_source_pilot/materialization.py) と同じ意味の `GameMaterialization`（`supported`・`unsupported_reason`・`rows`・`forced_rows`・`unresolved_reasons`）と、未解決を除き強制手を含む全教師席判断の `MaterializationDecisionObservation`（`game_id`・`actor_seat`・`bot_id`・`decision_kind`・`decision`・`teacher_action`・`legal_action_count`・`is_riichi_declared`）を確定行と同じ順で返すこと。名前・意味が変わる場合は [games.py](../adapters/games.py) の照合を更新してから実行する。
 - `decision` はplayer-safeな `DecisionContext` で、`teacher_action` はその合法手と一意に一致すること。0.4.12で扱えない対局はunsupportedとして全体を拒否すること（推測で補わない）。
 - 対局IDは `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` に収まること（`game_uuid` を想定。異なる形式なら検査を見直してから実行）。
 
-対応完了後の残作業は、Arena環境で動く約30行のホストスクリプトだけ: 承認済みmanifestを読み、各対局の生データを `source_ref` から読んで `require_content` でhashを照合し、提供形式に応じてMJAI eventsへ変換して `materialize_game` を呼ぶ `replay(game, observe)` を作り、`run()` に渡す。Arena・RiichiEnv・lisjongのrevisionはmanifestに記録する。提供形式とイベント変換は取得条件の確認後に決める。
+[初回専用ホスト](../scripts/initial10.py) はLearningの外側でArenaを利用する。推論側に依存を追加しない。
+[固定順](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7662882442)・[日時の決定](https://github.com/lisbun/lisjong-learning/issues/1#issuecomment-7662988796)に従う。
+
+- 既存の `~/projects/lisjong-run-artifacts/discard-v1-initial-10/source/` を使用。先頭の `acquisition.json` と `raw/<uuid>.jsonl.gz` は固定URL、取得完了UTC、サイズ、SHA-256で照合し、失敗しても再取得しない。
+- `acquire` は `source/initial/` を一度だけ作成。公開metadata 10 GETの後、2〜10番の原本のみ9 GETまで。各15秒、直列、応答後2秒以上、1件あたりmetadata 1 MiB、原本16 MiB、redirect・retryなし。失敗時はその場で終了し、作成物を消してやり直さない。
+- metadata原文（played_atも含む）と取得URL・時刻・hash等の `receipts.json` をinitial内に保存。公式UTC日付の個別原本を取得した証拠を使い、終了日は2026-12-13。受領時刻はmanifestでUTC秒に切り下げ、詳細は受領記録に保持。
+- [四麻rankedの半荘仕様](https://riichi.dev/docs/ranked)、[既存のモード](https://github.com/lisbun/lisjong-arena/blob/265ce0576af423e9a9c8a3cd555a006b9cc10488/src/lisjong_arena/riichilab_source_pilot/dataset.py)、先行1件の赤牌確認を根拠に、各対局のranked・4席・bot ID・UUID・4人分の手牌と照合する。明示modeの矛盾は停止。南入・赤牌の出現自体を選別に使わない。
+- `train` はネットワークを使わない。取得時の標準出力のSHA-256で受領記録を照合し、metadataとmanifest、原本hash、MJAI lifecycle、必須UUIDを確認して既存の再構築と学習を呼ぶ。出力は新規の `run/` のみ。再構築失敗1件でも全体停止。既存verifyは保存行から再学習して確認する。
+
+WSL2、両方のcheckoutは承認されたcleanな版を使う。合成検査はArenaの手作りfixtureのみで、外部取得はモック。実行承認前に以下の合成検査まで行える。
+
+```bash
+set -euo pipefail
+A="$HOME/projects/lisjong-arena"
+P="$A/.venv/bin/python"
+cd "$HOME/projects/lisjong-learning"
+cargo build --offline --release --locked
+PYTHONPATH="$A/tests" "$P" -B -m unittest -v scripts.test_initial10
+```
+
+**以下は#1の実行票で版と条件を確定し、取得・学習・verifyを承認された場合のみ。** 上の変数と作業場所を引き継ぐ。receiptの出力は取得時に記録し、後から計算し直して置き換えない。
+
+```bash
+set -euo pipefail
+umask 077
+scope=(systemd-run --user --scope --quiet -p MemoryMax=4G)
+key=$("${scope[@]}" timeout -s INT -k 60 600 "$P" -B -m scripts.initial10 acquire)
+[[ "$key" =~ ^[0-9a-f]{64}$ ]]
+echo "$key"
+"${scope[@]}" timeout -s INT -k 60 2100 "$P" -B -m scripts.initial10 train "$key"
+"${scope[@]}" timeout -s INT -k 60 2100 "$P" -B -m adapters.run verify \
+  "$HOME/projects/lisjong-run-artifacts/discard-v1-initial-10/run" --worker target/release/lisjong-learning
+```
 
 ## 5. 半荘接続（Arena #630）
 
@@ -133,6 +165,6 @@ seedはArenaの既使用の開発seed（472000〜472006、registry外）に限�
 
 ## 7. 未確認事項
 
-実ログの提供・形式・帰属表示の実物、0.4.12での再構築成功率、実データの教師行数と分布、学習モデルでのengine上の完走と推論費用（開発seedでの実行は合成モデルのR0だけ）、WSL2・Windows・macOSでの実行（現在の検証はLinux container）、worker自身のpeak RSS（現在の記録は上限値）。
+残り9件の提供・個別形式、0.4.12での再構築成功率、実データの教師行数と分布、学習モデルでのengine上の完走と推論費用（開発seedでの実行は合成モデルのR0だけ）、初回実データでのWSL2実行、worker自身のpeak RSS（現在の記録は上限値）。
 
 Python試験はCIで実行しない。lisjongはPython 3.13以上（`typing.TypeIs`）を要し、runnerの標準Python（3.12）では動かない。CIへ入れるには、Python 3.14の導入（`actions/setup-python` の固定）と、lisjong `c0bf758` のsourceを作業treeの外に取得してimport pathへ置く手順が要る。workflowの変更とaction・外部取得の固定の確認を伴うため別作業とし、それまではPRに手元の結果（Python 3.14と3.13）を記録する。
