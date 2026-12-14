@@ -274,6 +274,23 @@ pub(crate) enum Refused {
     Exhausted { finite: bool },
 }
 
+impl Refused {
+    /// Only a search whose every trial was finite is a stall.
+    const fn stalled(&self) -> Option<Stalled> {
+        match self {
+            Self::Exhausted { finite: true } => Some(Stalled::LineSearch),
+            Self::Exhausted { finite: false } | Self::Direction => None,
+        }
+    }
+
+    const fn message(&self) -> &'static str {
+        match self {
+            Self::Exhausted { .. } => Stalled::LineSearch.message(),
+            Self::Direction => "not a descent direction",
+        }
+    }
+}
+
 /// Armijo backtracking from step 1, halving at most MAX_BACKTRACKS times.
 /// Returns the accepted step and the number of halvings.
 pub(crate) fn armijo(
@@ -403,28 +420,23 @@ fn descend(
         let step = |t: f64| -> Vec<f64> { w.iter().zip(&d).map(|(a, b)| a + t * b).collect() };
         let (t, k) = match armijo(f, slope, |t| evaluate(&step(t), data, None).0) {
             Ok(found) => found,
-            Err(Refused::Exhausted { finite: true }) => {
-                return Err(Halt::Stalled(Stall {
-                    reason: Stalled::LineSearch,
-                    weights: w,
-                    iterations,
-                    backtracks,
-                }));
+            Err(refused) => {
+                return Err(match refused.stalled() {
+                    Some(reason) => Halt::Stalled(Stall {
+                        reason,
+                        weights: w,
+                        iterations,
+                        backtracks,
+                    }),
+                    None => stop(refused.message()).into(),
+                });
             }
-            Err(Refused::Exhausted { finite: false }) => {
-                return Err(stop(Stalled::LineSearch.message()).into());
-            }
-            Err(Refused::Direction) => return Err(stop("not a descent direction").into()),
         };
         w = step(t);
         if !in_range(&w) {
             return Err(stop("weights out of range").into());
         }
-        creep = if below_resolution(-slope, f) {
-            creep + 1
-        } else {
-            0
-        };
+        creep = crept(creep, -slope, f);
         backtracks += k;
         iterations += 1;
     }
@@ -437,6 +449,15 @@ fn in_range(w: &[f64]) -> bool {
 /// A finite, strictly positive predicted decrease that the rounding of `f` hides.
 fn below_resolution(predicted: f64, f: f64) -> bool {
     f.is_finite() && predicted > 0.0 && predicted <= RESOLUTION * f.abs().max(1.0)
+}
+
+/// The run of accepted steps below the rounding; any other step ends it.
+fn crept(run: usize, predicted: f64, f: f64) -> usize {
+    if below_resolution(predicted, f) {
+        run + 1
+    } else {
+        0
+    }
 }
 
 /// What the polish saw: values at its start and after every update.

@@ -321,6 +321,49 @@ def _lines(values) -> bytes:
     return b"".join(json.dumps(v, sort_keys=True).encode() + b"\n" for v in values)
 
 
+def identities(
+    source: Path,
+    initial: Path,
+    m0: Path,
+    worker,
+    old_worker,
+    *,
+    worker_sha256: str,
+    learning_revision: str,
+    config: Config,
+    materialization,
+) -> dict:
+    """Every identity that must hold before a run. Writes nothing and opens no raw log."""
+    fixed, exp = config == CONFIG, config.expected
+    parent = (source / "manifest.json").read_bytes()
+    real = sha256(parent).hexdigest() == data.DataPlan().parent_manifest
+    if real != fixed:
+        raise Stop("the real games need the fixed config, and nothing else uses it")
+    if not _SHA256.fullmatch(worker_sha256):
+        raise Stop("the new worker's SHA-256 must be fixed in advance")
+    code = _provenance(worker, require_clean=fixed)
+    if fixed and code["commit"] != learning_revision:
+        raise Stop("Learning is not the fixed revision")
+    manifest = data.convert_manifest(parent, config.data)
+    inputs = {
+        "parent_manifest": (source / "manifest.json", config.data.parent_manifest),
+        "old_manifest": (initial / "run/manifest.json", exp.old_manifest),
+        "old_train_rows": (initial / "run/train.rows", exp.old_train_rows),
+        "m0_model": (m0, exp.m0_model),
+        "old_worker": (Path(old_worker[0]), exp.old_worker),
+        "worker": (Path(worker[0]), worker_sha256),
+    }
+    for name, (path, digest) in inputs.items():
+        if _file_digest(path) != digest:
+            raise Stop(f"{name} differs from its fixed identity")
+    return {
+        "code": code,
+        "manifest": manifest,
+        "inputs": inputs,
+        "environment": check_environment(exp, materialization),
+    }
+
+
 def run(
     source: Path,
     initial: Path,
@@ -343,7 +386,7 @@ def run(
 
     materialize = materialize_game or materialization.materialize_game
     fixed = config == CONFIG
-    limits, rule, exp = config.limits, config.rule, config.expected
+    limits, rule = config.limits, config.rule
     source, initial, m0, out = (Path(p).resolve() for p in (source, initial, m0, out))
     _check_output(out)
     if shutil.disk_usage(out.parent).free < limits.min_free_disk_bytes:
@@ -352,29 +395,21 @@ def run(
     check = meter.check
 
     with meter.stage("preflight"):
-        parent = (source / "manifest.json").read_bytes()
-        real = sha256(parent).hexdigest() == data.DataPlan().parent_manifest
-        if real != fixed:
-            raise Stop("the real games need the fixed config, and nothing else uses it")
         cgroup = own_cgroup(limits) if fixed or check_cgroup else None
-        if not _SHA256.fullmatch(worker_sha256):
-            raise Stop("the new worker's SHA-256 must be fixed in advance")
-        code = _provenance(worker, require_clean=fixed)
-        if fixed and code["commit"] != learning_revision:
-            raise Stop("Learning is not the fixed revision")
-        manifest = data.convert_manifest(parent, config.data)
-        inputs = {
-            "parent_manifest": (source / "manifest.json", config.data.parent_manifest),
-            "old_manifest": (initial / "run/manifest.json", exp.old_manifest),
-            "old_train_rows": (initial / "run/train.rows", exp.old_train_rows),
-            "m0_model": (m0, exp.m0_model),
-            "old_worker": (Path(old_worker[0]), exp.old_worker),
-            "worker": (Path(worker[0]), worker_sha256),
-        }
-        for name, (path, digest) in inputs.items():
-            if _file_digest(path) != digest:
-                raise Stop(f"{name} differs from its fixed identity")
-        environment = check_environment(exp, materialization)
+        found = identities(
+            source,
+            initial,
+            m0,
+            worker,
+            old_worker,
+            worker_sha256=worker_sha256,
+            learning_revision=learning_revision,
+            config=config,
+            materialization=materialization,
+        )
+        code, manifest, inputs, environment = (
+            found[k] for k in ("code", "manifest", "inputs", "environment")
+        )
     raw_dir = source / "raw/games"
     out.mkdir()
     result = {
@@ -692,13 +727,16 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("run")
-    for name in ("source", "initial", "m0", "out"):
-        p.add_argument(name, type=Path)
-    for name in ("worker-sha256", "old-worker"):
-        p.add_argument(f"--{name}", required=True)
+    c = commands.add_parser("check", help="the identities of a run; starts nothing")
+    for command in (p, c):
+        for name in ("source", "initial", "m0"):
+            command.add_argument(name, type=Path)
+        for name in ("worker-sha256", "old-worker"):
+            command.add_argument(f"--{name}", required=True)
+    p.add_argument("out", type=Path)
     v = commands.add_parser("verify")
     v.add_argument("out", type=Path)
-    for command in (p, v):
+    for command in (p, c, v):
         for name in ("worker", "learning-revision", "config-sha256"):
             command.add_argument(f"--{name}", required=True)
     args = parser.parse_args(argv)
@@ -709,6 +747,22 @@ def main(argv=None) -> int:
             args.out, (args.worker,), learning_revision=args.learning_revision
         )
         print(json.dumps(checked, sort_keys=True))
+        return 0
+    if args.command == "check":
+        from lisjong_arena.riichilab_source_pilot import materialization
+
+        found = identities(
+            args.source,
+            args.initial,
+            args.m0,
+            (args.worker,),
+            (args.old_worker,),
+            worker_sha256=args.worker_sha256,
+            learning_revision=args.learning_revision,
+            config=CONFIG,
+            materialization=materialization,
+        )
+        print(json.dumps({"checked": True, "games": len(found["manifest"]["games"])}))
         return 0
     result = run(
         args.source,

@@ -40,7 +40,7 @@ def _environment() -> dict[str, str]:
 
 def _stderr_tail(file) -> str:
     file.seek(0)
-    return file.read(512).decode("ascii", "replace").strip()
+    return file.read(1024).decode("ascii", "replace").strip()
 
 
 def _kill(proc: subprocess.Popen) -> None:

@@ -992,11 +992,36 @@ class FixtureRunTests(unittest.TestCase):
     def test_the_command_line_names_the_config(self):
         for command in (
             ["run", "s", "i", "m", "o", "--worker-sha256", "0", "--old-worker", "w"],
+            ["check", "s", "i", "m", "--worker-sha256", "0", "--old-worker", "w"],
             ["verify", "o"],
         ):
             words = ["--worker", "w", "--learning-revision", "0"]
             with self.assertRaisesRegex(Stop, "not the one fixed"):
                 s2.main([*command, *words, "--config-sha256", "0" * 64])
+
+    def test_the_check_command_passes_and_writes_nothing(self):
+        initial, source = self.root / "initial", self.root / "source"
+        revision = self.result["code"]["commit"]
+
+        def check(worker_sha256):
+            words = [source, initial, self.root / "m0.txt", "--worker", *WORKER]
+            words += ["--worker-sha256", worker_sha256, "--old-worker", *WORKER]
+            words += ["--learning-revision", revision]
+            words += ["--config-sha256", self.config.digest()]
+            return s2.main(["check", *map(str, words)])
+
+        before = sorted(self.root.rglob("*"))
+        # The fixture's parent manifest is not the real one, so neither may it be "fixed".
+        with (
+            patch.object(s2, "CONFIG", self.config),
+            patch.object(data, "DataPlan", lambda: self.config.data),
+            patch.object(s2, "_provenance", lambda *a, **k: {"commit": revision}),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(check(_file_digest(WORKER[0])), 0)
+            with self.assertRaisesRegex(Stop, "worker differs"):
+                check("0" * 64)
+        self.assertEqual(sorted(self.root.rglob("*")), before)
 
     def test_a_stop_keeps_the_fits_before_it(self):
         real, calls = s2.fit_model, []

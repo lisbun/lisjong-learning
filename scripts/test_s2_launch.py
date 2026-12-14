@@ -485,13 +485,58 @@ class CommandTests(unittest.TestCase):
             (Path(tmp) / "A/online").write_text("1\n")
             self.assertTrue(sl.on_mains())
 
+    def home(self, tmp) -> Path:
+        home = Path(tmp)
+        for name in ("learning/target/release", "arena", "lisjong", "venv/bin"):
+            (home / name).mkdir(parents=True)
+        (home / "learning/target/release/lisjong-learning").write_bytes(b"w")
+        (home / "venv/bin/python").symlink_to(sys.executable)
+        return home
+
+    def test_a_check_uses_the_arguments_of_the_run_and_creates_nothing(self):
+        words = ["/h", "--source", "/s", "--old", "/o", "--config-sha256", "C"]
+        words += ["--learning-revision", "L", "--worker-sha256", "W"]
+        words += ["--launcher-sha256", "X"]
+        for code, others, started, expected in (
+            (0, True, False, 0),
+            (1, True, False, 1),
+            (0, False, False, 1),
+            (0, True, True, 1),
+        ):
+            seen = []
+
+            def fake_run(command, **kw):
+                seen.append(command)
+                return NS(returncode=code, stderr="")
+
+            with (
+                self.subTest(code=code, others=others, started=started),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(sl, "identities", lambda *a: {"x": others}),
+                patch.object(sl, "on_mains", lambda: True),
+                patch.object(sl.subprocess, "run", fake_run),
+                patch.object(sl.signal, "signal"),
+                patch.object(sl, "launch") as launch,
+                patch("builtins.print"),
+            ):
+                if started:
+                    (Path(tmp) / "evidence/run").mkdir(parents=True)
+                before = list(Path(tmp).rglob("*"))
+                self.assertEqual(sl.main(["check", tmp, *words[1:]]), expected)
+                self.assertEqual(list(Path(tmp).rglob("*")), before)
+                launch.assert_not_called()
+                (command,) = seen
+                at = command.index("check")
+                self.assertEqual(
+                    command[at : at + 5],
+                    ["check", "/s", "/o", "/o/semantic-bc-19/model.c2.txt", "--worker"],
+                )
+                self.assertNotIn(str(Path(tmp).resolve() / "out/s2"), command)
+                self.assertEqual(command[command.index("--config-sha256") + 1], "C")
+
     def test_another_identity_stops_before_any_unit(self):
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            for name in ("learning/target/release", "arena", "lisjong", "venv/bin"):
-                (home / name).mkdir(parents=True)
-            (home / "learning/target/release/lisjong-learning").write_bytes(b"w")
-            (home / "venv/bin/python").symlink_to(sys.executable)
+            home = self.home(tmp)
             done = subprocess.run(
                 [sys.executable, "-B", "-m", "scripts.s2_launch", "rehearse", tmp]
                 + ["--learning-revision", "x", "--worker-sha256", "x"]

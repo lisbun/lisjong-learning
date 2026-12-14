@@ -2,6 +2,7 @@
 
     python -B -m scripts.s2_launch run HOME --source DIR --old DIR <identities>
     python -B -m scripts.s2_launch rehearse HOME <identities>      (synthetic games)
+    python -B -m scripts.s2_launch check HOME <as for run>         (starts nothing)
 
 Both stages share one real-time budget, measured on CLOCK_MONOTONIC_RAW from before the
 first unit starts: the run must end by RUN_DEADLINE, the verification by VERIFY_DEADLINE,
@@ -11,11 +12,14 @@ behind real time under WSL2 (Arena #637), so they are only a second line.
 Verification starts only after a run that met every condition. Any other end is a STOP:
 the evidence directory is used once, so nothing here can be started a second time. The
 watch is the one of the Arena #637 run, reduced to what two sequential units need.
-Stdlib only, Linux with a systemd user manager, outside the units it starts.
+`check` repeats the preflight of `run` without using the one start: it reads manifests
+and digests, opens no raw log and creates nothing. Stdlib only, Linux with a systemd user
+manager, outside the units it starts.
 """
 
 import argparse
 import json
+import os
 import platform
 import signal
 import subprocess
@@ -427,6 +431,11 @@ def run_unit(unit: Unit, logs: Path, origin: dict, *, fault=None, sampled=None):
     e = {"argv": argv}
     cgroup = slice_path / service
     client, caught, live = {"process": None}, None, {}
+    limits = {
+        "memory.max": str(unit.memory),
+        "memory.swap.max": "0",
+        "memory.oom.group": "1",
+    }
     watch = unit_watch(service, cgroup, unit.deadline, client, origin, fault)
     try:
         process = client["process"] = subprocess.Popen(
@@ -436,9 +445,9 @@ def run_unit(unit: Unit, logs: Path, origin: dict, *, fault=None, sampled=None):
             watch.check()
             if sampled is not None:
                 sampled(cgroup)
-            if not live.get("memory.max"):
-                names = ("memory.max", "memory.swap.max", "memory.oom.group")
-                live = {n: read(cgroup / n) for n in names}
+            # The cgroup exists a moment before systemd has written its limits.
+            if live != limits and cgroup.exists():
+                live = {n: read(cgroup / n) for n in limits}
             time.sleep(0.1)
     except BaseException as error:
         for number in SIGNALS:
@@ -461,18 +470,12 @@ def run_unit(unit: Unit, logs: Path, origin: dict, *, fault=None, sampled=None):
         e["systemd_run"] = {"exit": process.returncode, "output": output}
     e["watch"] = watch.finish()
     e["live"] = live
-    e["final"] = properties(service, "ActiveState,Result,ExecMainCode,ExecMainStatus")
     e["slice"] = s
     checks = _close_slice(slice_path, cgroup, s)
     ctl("reset-failed", service)
     started = e.get("systemd_run", {"exit": None, "output": ""})
     checks |= {
-        "service limits were live": live
-        == {
-            "memory.max": str(unit.memory),
-            "memory.swap.max": "0",
-            "memory.oom.group": "1",
-        },
+        "service limits were live": live == limits,
         "service exited 0": started["exit"] == 0
         and "Finished with result: success" in started["output"],
         "watch healthy and in time": in_time(e["watch"], unit.deadline),
@@ -518,7 +521,7 @@ def save(path: Path, document) -> None:
         handle.write("\n")
 
 
-def launch(run: Unit, verify: Unit, out: Path, logs: Path, preflight, after) -> dict:
+def launch(run: Unit, verify: Unit, out: Path, logs: Path, before, after) -> dict:
     """Preflight, run, verify; stops at the first condition that does not hold.
 
     `logs` must be new: it is the latch that makes this the only start.
@@ -534,7 +537,7 @@ def launch(run: Unit, verify: Unit, out: Path, logs: Path, preflight, after) -> 
         return bool(checks) and all(v is True for v in checks.values())
 
     try:
-        if not stage("preflight", {**preflight(), "output is new": not out.exists()}):
+        if not stage("preflight", {**before(), "output is new": not out.exists()}):
             raise LaunchStop("preflight")
         out.parent.mkdir(exist_ok=True)
         for unit, accepted in (
@@ -612,7 +615,7 @@ def units(args) -> tuple[Unit, Unit, Path]:
         },
     }
     trees = [home / name for name in ("learning", "arena", "lisjong", "venv")]
-    if args.command == "run":
+    if args.command != "rehearse":
         out = home / "out/s2"
         pins = ["--learning-revision", args.learning_revision]
         pins += ["--config-sha256", args.config_sha256]
@@ -651,22 +654,47 @@ def units(args) -> tuple[Unit, Unit, Path]:
     )
 
 
+def preflight(args, run: Unit) -> dict:
+    checks = {
+        **identities(args.home, args),
+        "on mains power": on_mains(),
+        "Linux": platform.system() == "Linux",
+    }
+    if args.command != "rehearse":
+        # The run's own identity checks, with its exact arguments except the output.
+        words = list(map(str, run.command))
+        at = words.index("run")
+        command = [*words[:at], "check", *words[at + 1 : at + 4], *words[at + 5 :]]
+        done = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=run.directory,
+            env={**os.environ, **run.environment},
+        )
+        checks["inputs, config and environment"] = done.returncode == 0
+        if done.returncode != 0:
+            print(done.stderr.strip()[-2000:], file=sys.stderr)
+    return checks
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "rehearse"):
+    for name in ("check", "run", "rehearse"):
         p = commands.add_parser(name)
         p.add_argument("home", type=Path)
         p.add_argument("--learning-revision", required=True)
         p.add_argument("--worker-sha256", required=True)
         p.add_argument("--launcher-sha256", required=True)
-        if name == "run":
+        if name != "rehearse":
             p.add_argument("--config-sha256", required=True)
             p.add_argument("--source", type=Path, required=True)
             p.add_argument("--old", type=Path, required=True)
     args = parser.parse_args(argv)
     args.home = args.home.resolve()
-    if args.command == "run":
+    if args.command != "rehearse":
         args.source, args.old = args.source.resolve(), args.old.resolve()
 
     def interrupted(number, _frame):
@@ -675,6 +703,13 @@ def main(argv=None) -> int:
     for number in SIGNALS:
         signal.signal(number, interrupted)
     run, verify, out = units(args)
+    if args.command == "check":
+        checks = preflight(args, run)
+        checks["not started before"] = not (
+            out.exists() or (args.home / "evidence/run").exists()
+        )
+        print(json.dumps(checks, indent=2))
+        return 0 if all(v is True for v in checks.values()) else 1
     logs = args.home / "evidence" / args.command
     try:
         done = launch(
@@ -682,11 +717,7 @@ def main(argv=None) -> int:
             verify,
             out,
             logs,
-            lambda: {
-                **identities(args.home, args),
-                "on mains power": on_mains(),
-                "Linux": platform.system() == "Linux",
-            },
+            lambda: preflight(args, run),
             lambda: identities(args.home, args),
         )
     except LaunchStop as error:

@@ -633,6 +633,22 @@ fn other_failures_are_never_polished() {
     );
 }
 
+#[test]
+fn only_finite_searches_and_unbroken_runs_count_as_stalled() {
+    let finite = Refused::Exhausted { finite: true };
+    assert_eq!(finite.stalled(), Some(Stalled::LineSearch));
+    for (refused, message) in [
+        (Refused::Exhausted { finite: false }, "line search failed"),
+        (Refused::Direction, "not a descent direction"),
+    ] {
+        assert_eq!((refused.stalled(), refused.message()), (None, message));
+    }
+    assert_eq!(crept(4, 1e-16, 2.0), 5);
+    for predicted in [1e-12, 0.0, -1e-16, f64::NAN, f64::INFINITY] {
+        assert_eq!(crept(4, predicted, 2.0), 0, "{predicted}");
+    }
+}
+
 /// One-dimensional polish over scripted `(f, g, h)` values, one per evaluation.
 fn scripted(
     reason: Stalled,
