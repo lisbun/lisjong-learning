@@ -21,7 +21,7 @@ from scripts import s2_launch
 from scripts import s3_launch as sl
 
 STAND_IN = """
-import json, os, sys, time
+import hashlib, json, os, sys, time
 from pathlib import Path
 
 words = sys.argv[1:]
@@ -32,7 +32,20 @@ time.sleep(0.7)  # long enough for the launcher to read the live limits
 if command == "plan":
     print(json.dumps({"plan_digest": "D"}))
 elif command == "verify":
-    print(json.dumps({"selection": "other"} if act == "verify" else judgement))
+    files = {
+        p.name: {
+            "bytes": p.stat().st_size,
+            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        }
+        for p in Path(option("--output")).iterdir()
+    }
+    if act == "swap":  # another output with the same judgement
+        files["starts.jsonl"]["sha256"] = "0" * 64
+    said = {"files": files, "judgement": judgement}
+    if act == "verify":
+        said["judgement"] = {"selection": "other"}
+    said |= {"plan_digest": "D", "result_digest": "E" if act == "digest" else "R"}
+    print(json.dumps(said))
 else:
     out = Path(option("--output"))
     if act == "hang":
@@ -46,11 +59,13 @@ else:
         "metrics": {"judgement": judgement},
         "mode": "production" if command == "run" else "rehearsal",
         "plan_digest": "other" if act == "plan" else "D",
+        "result_digest": "R",
     }
     if act == "stop":
         (out / "stopped.json").write_text("{}")
         sys.exit(2)
     (out / "result.json").write_text(json.dumps(result))
+    (out / "starts.jsonl").write_text("synthetic")
     if act == "large":
         with open(out / "starts.jsonl", "wb") as handle:
             handle.truncate((256 << 20) + 1)
@@ -139,11 +154,15 @@ class LaunchTests(unittest.TestCase):
         saved = self.saved()
         self.assertEqual((saved["status"], saved["stage"]), ("PASS", "budget"))
         original = self.home / "out" / f"rehearse-{self.label}/result.json"
-        self.assertEqual(
-            (self.copy / "result.json").read_bytes(), original.read_bytes()
+        self.assertEqual(sl.files(self.copy / "output"), sl.files(original.parent))
+        done = subprocess.run(
+            ["sha256sum", "-c", "--strict", "SHA256SUMS"],
+            cwd=self.copy,
+            capture_output=True,
+            text=True,
         )
-        sums = (self.copy.parent / "copy.SHA256SUMS").read_text()
-        self.assertEqual(sums, f"{sl.digest(original)}  copy/result.json\n")
+        self.assertEqual((done.returncode, done.stdout.count("OK")), (0, 2))
+        self.assertEqual(self.places(), {"copy"})
         limits = saved["stages"][f"ll29-rehearse-{self.label}"]["evidence"]["live"]
         self.assertEqual(limits["memory.max"], str(2 << 30))
         self.assertEqual(limits["memory.swap.max"], "0")
@@ -162,6 +181,115 @@ class LaunchTests(unittest.TestCase):
         self.assertFalse(self.copy.exists())
         self.assertNotIn("collect", saved["stages"])
 
+    def places(self):
+        """What lies at the collection: the copy, a partial one or a withdrawn one."""
+        return {p.name for p in self.copy.parent.glob("copy*")}
+
+    def stopped(self, stage, reason, **more):
+        self.assertEqual(self.launch("rehearse", **more), 1)
+        saved = self.saved()
+        self.assertEqual((saved["status"], saved["stage"]), ("STOP", stage))
+        self.assertIn(reason, self.failed(saved))
+        return saved
+
+    def unharmed(self):
+        """The original output and the evidence stay after any STOP."""
+        out = self.home / "out" / f"rehearse-{self.label}"
+        self.assertEqual(
+            {p.name for p in out.iterdir()}, {"result.json", "starts.jsonl"}
+        )
+
+    def test_a_stalled_copy_is_killed_at_the_deadline(self):
+        def stall(*_):
+            subprocess.run(["sleep", "77"])
+
+        budget = replace(sl.REHEARSAL, collect=12.0)
+        began = time.monotonic()
+        with (
+            patch.object(sl, "REHEARSAL", budget),
+            patch.object(sl.shutil, "copytree", stall),
+        ):
+            saved = self.stopped("collect", "stage healthy and in time")
+        self.assertLess(time.monotonic() - began, 30)
+        watch = saved["stages"]["collect"]["evidence"]["watch"]
+        self.assertEqual(watch["stop_reason"], "raw deadline")
+        self.assertTrue(watch["gone"])  # with the process that it had started
+        self.assertEqual(self.places(), {"copy.partial"})
+        self.unharmed()
+
+    def test_a_stalled_preflight_starts_nothing(self):
+        budget = replace(sl.REHEARSAL, preflight=2.0)
+        with (
+            patch.object(sl, "REHEARSAL", budget),
+            patch.object(sl, "identities", lambda args: time.sleep(60)),
+        ):
+            saved = self.stopped("preflight", "stage healthy and in time")
+        self.assertEqual(list(saved["stages"]), ["preflight"])
+        self.assertFalse((self.home / "out").exists())
+
+    def test_a_failed_or_wrong_copy_is_not_published(self):
+        real = sl.shutil.copytree
+
+        def fails(source, target):
+            real(source, target)
+            raise OSError("disk full")
+
+        def wrong(source, target):
+            real(source, target)
+            (target / "starts.jsonl").write_text("synthetiC")
+
+        for copytree, reason in (
+            (fails, "finished"),
+            (wrong, "the copy is what was verified"),
+        ):
+            self.label = f"t{uuid.uuid4().hex[:8]}"
+            self.copy = self.copy.parent / self.label / "copy"
+            self.copy.parent.mkdir()
+            with self.subTest(reason), patch.object(sl.shutil, "copytree", copytree):
+                self.stopped("collect", reason)
+                self.assertEqual(self.places(), {"copy.partial"})
+                self.unharmed()
+
+    def test_an_output_changed_after_its_verification_is_not_published(self):
+        def changes(args):
+            output = self.home / "out" / f"rehearse-{self.label}/result.json"
+            if output.exists():  # the second call; the judgement stays the same
+                output.write_text(output.read_text() + " ")
+            return {"ok": True}
+
+        with patch.object(sl, "identities", changes):
+            self.stopped("collect", "the original is what was verified")
+        self.assertEqual(self.places(), {"copy.partial"})
+
+    def test_a_late_end_withdraws_the_published_copy(self):
+        real = sl.spent
+        evidence = self.home / "evidence"
+        for stage, late in (
+            ("budget", self.copy.exists),
+            ("record", lambda: any(evidence.glob(f"*{self.label}/launch.json"))),
+        ):
+            self.label = f"t{uuid.uuid4().hex[:8]}"
+
+            def spent(origin, late=late):
+                return 3_600.0 if late() else real(origin)
+
+            with self.subTest(stage), patch.object(sl, "spent", spent):
+                self.assertEqual(self.launch("rehearse"), 1)
+                saved = self.saved()
+                self.assertEqual((saved["status"], saved["stage"]), ("STOP", stage))
+                self.assertEqual(saved["copy"], "withdrawn")
+                self.assertEqual(self.places(), {"copy.STOP"})
+                self.unharmed()
+            (self.copy.parent / "copy.STOP").rename(self.home / self.label)
+
+    def test_an_earlier_partial_or_withdrawn_copy_blocks_the_start(self):
+        for name in ("copy", "copy.partial", "copy.STOP"):
+            self.label = f"t{uuid.uuid4().hex[:8]}"
+            (self.copy.parent / name).mkdir()
+            with self.subTest(name):
+                self.stopped("preflight", "collection is new")
+            (self.copy.parent / name).rmdir()
+
     def test_memory_over_the_limit_stops(self):
         self.assertEqual(self.launch("rehearse", "memory"), 1)
         self.assertIn("memory.events max/oom/oom_kill are 0", self.failed(self.saved()))
@@ -172,13 +300,15 @@ class LaunchTests(unittest.TestCase):
             ("stop", "service exited 0"),
             ("large", "output within the limit"),
             ("verify", "verified this result"),
+            ("digest", "verified this result"),
+            ("swap", "verified these files"),
             ("dirty", "ok"),
         ):
             with self.subTest(act):
                 self.label = f"t{uuid.uuid4().hex[:8]}"
                 self.assertEqual(self.launch("rehearse", act), 1)
                 self.assertIn(reason, self.failed(self.saved()))
-                self.assertFalse(self.copy.exists())
+                self.assertEqual(self.places(), set())
 
     def test_a_run_needs_the_approved_plan_before_and_after(self):
         for number, (act, plan, reason) in enumerate(
@@ -230,12 +360,13 @@ class CommandTests(unittest.TestCase):
         return [*words, "--plan-digest", "D"] if command == "run" else words
 
     def test_the_fixed_budgets(self):
-        self.assertEqual(sl.PRODUCTION, sl.Budget(12_600, 14_100, 14_400))
-        self.assertEqual(sl.REHEARSAL, sl.Budget(3_000, 3_300, 3_600))
+        self.assertEqual(sl.PRODUCTION, sl.Budget(300, 12_600, 14_100, 14_340, 14_400))
+        self.assertEqual(sl.REHEARSAL, sl.Budget(300, 3_000, 3_300, 3_540, 3_600))
         self.assertEqual((sl.MEMORY, sl.MAX_OUTPUT_BYTES), (2 << 30, 256 << 20))
         for budget in (sl.PRODUCTION, sl.REHEARSAL):
             # The stop itself may take the grace and a kill, still inside the total.
-            spare = min(budget.total - budget.verify, budget.verify - budget.run)
+            ends = (budget.run, budget.verify, budget.collect, budget.total)
+            spare = min(b - a for a, b in zip(ends, ends[1:], strict=False))
             self.assertGreaterEqual(spare, s2_launch.STOP_TIMEOUT + 10)
 
     def test_the_run_and_its_plan_take_the_same_inputs(self):
@@ -245,7 +376,8 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(first[1:5], ["-B", "-m", sl.MODULE, "run"])
         self.assertEqual(first[-2:], ["--output", str(out)])
         plan = [*map(str, sl.arena(args, "plan"))]
-        self.assertEqual([*plan[:4], "run", *plan[5:]], first[:-2])
+        approved = ["--plan-digest", "D"]  # Arena checks it before it plays
+        self.assertEqual([*plan[:4], "run", *plan[5:], *approved], first[:-2])
         for name, value in (
             ("--learning-root", "/h/src/lisjong-learning"),
             ("--workers", "4"),
@@ -305,7 +437,7 @@ class CommandTests(unittest.TestCase):
         ):
             run.return_value.stdout = "Python 3.13.0\n"
             checks = sl.identities(args)
-        self.assertEqual(len(checks), 8)
+        self.assertEqual(len(checks), 9)
         self.assertFalse(any(checks.values()))
 
 

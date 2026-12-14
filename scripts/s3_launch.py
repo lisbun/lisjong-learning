@@ -7,24 +7,33 @@
 Arena (`lisjong_arena.learning_one_player_v2`) plays, judges and binds every input; this
 file only holds the limits from outside, with the watch and the units of `s2_launch`. One
 real-time budget covers everything: the deadlines below are absolute seconds on
-CLOCK_MONOTONIC_RAW since one origin taken before the preflight. The run must end by
-RUN_DEADLINE, the verification by VERIFY_DEADLINE, and the copy by TOTAL.
+CLOCK_MONOTONIC_RAW since one origin taken before the preflight. The launcher's own file
+work (preflight, acceptance, copy, publication) runs in separate processes under the same
+watch, so that a stalled disk cannot outlive the budget either.
 
-`run` starts once: its evidence directory is the latch, and the plan Arena derives from the
-live inputs must have the approved digest before anything is played. A rehearsal uses
+`run` starts once: its evidence directory is the latch. The approved plan digest is checked
+in the preflight, by Arena itself on the plan it is about to play, and on the result.
+
+The verifier names every file it checked by SHA-256. The files after the run, after the
+verification, before and after the copy must all be those. The copy is built under another
+name and appears at `--collect` by one rename. It is a result only together with the
+record `launch.json` saying PASS, which is written last; any STOP after the rename moves it
+to `<name>.STOP`. The original output and the evidence are never removed. A rehearsal uses
 synthetic walls and models only and may be given a shorter run deadline. Any failed
-condition is a STOP; nothing is retried and a partial output is never copied as a result.
+condition is a STOP and nothing is retried.
 """
 
 import argparse
 import json
+import multiprocessing
 import os
 import platform
 import shutil
 import signal
 import subprocess
 import sys
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from scripts.s2_launch import (
@@ -32,11 +41,13 @@ from scripts.s2_launch import (
     PYTHON,
     SIGNALS,
     LaunchStop,
+    RawWatch,
     Unit,
     before,
     clocks,
     digest,
     git,
+    in_time,
     on_mains,
     peak,
     read,
@@ -53,15 +64,95 @@ MIN_FREE_BYTES = 1 << 30
 
 @dataclass(frozen=True)
 class Budget:
-    """RAW seconds since the launch; collection has what is left after `verify`."""
+    """RAW seconds since the launch, all from the one origin."""
 
+    preflight: float  # nothing starts later than this, so the run keeps its time
     run: float
     verify: float
-    total: float
+    collect: float  # identities, copy and publication
+    total: float  # what is left after `collect` is for a stop and the record
 
 
-PRODUCTION = Budget(run=12_600.0, verify=14_100.0, total=14_400.0)
-REHEARSAL = Budget(run=3_000.0, verify=3_300.0, total=3_600.0)
+PRODUCTION = Budget(300.0, 12_600.0, 14_100.0, 14_340.0, 14_400.0)
+REHEARSAL = Budget(300.0, 3_000.0, 3_300.0, 3_540.0, 3_600.0)
+GIVE_UP = 60.0  # seconds to end a stage's processes before leaving them behind
+
+
+def bounded(function, deadline: float, origin: dict):
+    """`function()` -> (checks, evidence) in its own process group, under the watch.
+
+    Returns (checks, evidence, caught). Whatever the function says, a late, undisturbed or
+    unanswered stage fails; at the deadline the whole group is stopped, then killed.
+    """
+    context = multiprocessing.get_context("fork")
+    receive, send = context.Pipe(duplex=False)
+
+    def child():
+        os.setpgid(0, 0)
+        for number in SIGNALS:
+            signal.signal(number, signal.SIG_DFL)
+        receive.close()
+        try:
+            answer = function()
+        except Exception as error:
+            answer = {"finished": False}, {"error": repr(error)}
+        send.send(answer)
+
+    process = context.Process(target=child)
+    process.start()
+    send.close()
+    try:
+        os.setpgid(process.pid, process.pid)  # whichever side is first
+    except OSError:
+        pass  # the child did it, or has already ended
+
+    def group(number):
+        os.killpg(process.pid, number)
+        return 0
+
+    def gone():
+        if process.is_alive():
+            return False
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    watch = RawWatch(
+        deadline,
+        lambda: group(signal.SIGTERM),
+        lambda: group(signal.SIGKILL),
+        gone,
+        origin=origin,
+    )
+    answer, caught, limit = None, None, None
+    try:
+        while answer is None or process.is_alive():
+            watch.check()
+            if watch.reason is not None:
+                limit = limit or time.monotonic() + GIVE_UP
+                if not process.is_alive() or time.monotonic() > limit:
+                    break
+            if answer is None and receive.poll(0.05):
+                try:
+                    answer = receive.recv()
+                except EOFError:  # it ended without an answer
+                    answer = {"finished": False}, None
+            elif answer is not None:
+                process.join(0.05)
+    except BaseException as error:
+        for number in SIGNALS:
+            signal.signal(number, signal.SIG_IGN)  # nothing may cut the recovery short
+        caught = error
+        watch.latch("launcher error")
+        watch.recover()
+    record = watch.finish()
+    receive.close()
+    checks, evidence = answer or ({"finished": False}, None)
+    good = caught is None and in_time(record, deadline)
+    checks = {**checks, "stage healthy and in time": good}
+    return checks, {"detail": evidence, "watch": record}, caught
 
 
 def identities(args) -> dict:
@@ -74,6 +165,9 @@ def identities(args) -> dict:
     ).stdout.strip()
     return {
         "this launcher": digest(__file__) == args.launcher_sha256,
+        # The revision and the clean tree below then bind `s2_launch` as well.
+        "launched from the bound checkout": Path(__file__).resolve().parents[1]
+        == args.home / "src/lisjong-learning",
         "Python": version == f"Python {PYTHON}",
         "worker": digest(args.worker) == args.worker_sha256,
         "wheel": digest(args.wheel) == args.wheel_sha256,
@@ -107,6 +201,8 @@ def arena(args, command: str, *extra) -> list:
         words += ["--m0-model", args.m0_model, "--m0-result", args.m0_result]
         words += ["--allocation-identity", args.allocation_identity]
         words += ["--ledger", args.ledger]
+    if command == "run":  # Arena compares it with the plan it is about to play
+        words += ["--plan-digest", args.plan_digest]
     return [*words, *extra]
 
 
@@ -132,7 +228,8 @@ def preflight(args, out: Path) -> dict:
         "Linux": platform.system() == "Linux",
         "on mains power": on_mains(),
         "output is new": not out.exists(),
-        "collection is new": not args.collect.exists() and args.collect.parent.is_dir(),
+        "collection is new": args.collect.parent.is_dir()
+        and not any(p.exists() for p in copies(args.collect)),
         "enough free space": min(
             shutil.disk_usage(p).free for p in (args.home, args.collect.parent)
         )
@@ -158,12 +255,21 @@ def files(out: Path) -> dict:
     }
 
 
-def run_accepted(args, out: Path) -> dict:
+def copies(target: Path) -> tuple[Path, Path, Path]:
+    """The published copy, the one being built and one withdrawn by a STOP."""
+    return (
+        target,
+        target.with_name(f"{target.name}.partial"),
+        target.with_name(f"{target.name}.STOP"),
+    )
+
+
+def run_accepted(args, out: Path) -> tuple[dict, dict]:
     """What the run itself must have left behind, before anything verifies it."""
     if not out.is_dir():
-        return {"the run published an output": False}
-    result = document(out / "result.json")
-    size = sum(entry["bytes"] for entry in files(out).values())
+        return {"the run published an output": False}, {}
+    result, found = document(out / "result.json"), files(out)
+    size = sum(entry["bytes"] for entry in found.values())
     checks = {
         "the run published a result": result.get("mode")
         == ("production" if args.command == "run" else "rehearsal")
@@ -174,77 +280,115 @@ def run_accepted(args, out: Path) -> dict:
         checks["result of the approved plan"] = (
             result.get("plan_digest") == args.plan_digest
         )
-    return checks
+    return checks, {"files": found}
 
 
-def verify_accepted(out: Path, log: Path) -> dict:
+def verify_accepted(out: Path, log: Path, found: dict) -> tuple[dict, dict]:
+    """The verifier checked exactly the files that the run left (`found`)."""
     said, result = document(log), document(out / "result.json")
     return {
-        "verified this result": bool(said)
-        and said == (result.get("metrics") or {}).get("judgement")
-    }
+        "verified these files": bool(found) and said.get("files") == found,
+        "verified this result": all(
+            type(said.get(name)) is str and said[name] == result.get(name)
+            for name in ("plan_digest", "result_digest")
+        )
+        and said.get("judgement") == (result.get("metrics") or {}).get("judgement"),
+        "unchanged since the run": files(out) == found,
+    }, {}
 
 
-def collect(out: Path, target: Path) -> tuple[dict, dict]:
-    """Copy the verified output and prove the copy; the original stays."""
-    original = files(out)
-    shutil.copytree(out, target)
-    copied = files(target)
-    with open(target.parent / f"{target.name}.SHA256SUMS", "x") as handle:
-        for name, entry in original.items():
-            handle.write(f"{entry['sha256']}  {target.name}/{name}\n")
-    return {"the copy is identical": copied == original}, {"files": original}
+def collect(out: Path, target: Path, found: dict) -> tuple[dict, dict]:
+    """Copy the verified files under another name and prove the copy."""
+    partial = copies(target)[1]
+    partial.mkdir()
+    shutil.copytree(out, partial / "output")
+    with open(partial / "SHA256SUMS", "x") as handle:
+        for name, entry in found.items():
+            handle.write(f"{entry['sha256']}  output/{name}\n")
+    return {
+        "the copy is what was verified": files(partial / "output") == found,
+        "the original is what was verified": files(out) == found,
+    }, {}
 
 
-def launch(args, run: Unit, verify: Unit, out: Path, logs: Path, total: float) -> dict:
+def publish(target: Path, found: dict) -> tuple[dict, dict]:
+    """One rename makes the finished copy appear at its final name."""
+    os.rename(copies(target)[1], target)
+    return {"the published copy is identical": files(target / "output") == found}, {}
+
+
+def withdraw(target: Path) -> str | None:
+    """After a STOP nothing stays at the final name. Nothing is deleted."""
+    if not target.exists():
+        return None
+    try:
+        os.rename(target, copies(target)[2])
+    except OSError as error:
+        return f"NOT withdrawn, without a PASS record it is no result: {error!r}"
+    return "withdrawn"
+
+
+def launch(args, run: Unit, verify: Unit, out: Path, logs: Path, budget: Budget):
     """Preflight, run, verify, identities again, copy; stops at the first failure.
 
-    `logs` must be new: it is the latch that makes this the only start. The total time is
-    judged after the copy and once more after the record was written.
+    `logs` must be new: it is the latch that makes this the only start. PASS is written
+    after the copy was published and the clock was read; if that write was late, the copy
+    is withdrawn and the record becomes STOP.
     """
     logs.mkdir(parents=True)
     origin = clocks()
     record = {"status": "STOP", "stage": "preflight", "origin": origin, "stages": {}}
+    publishing = False
 
-    def stage(name, checks, evidence=None):
+    def stage(name, checks, evidence=None, caught=None):
         record["stage"] = name
         record["stages"][name] = {"checks": checks, "evidence": evidence}
+        if caught is not None:
+            raise caught
         if not checks or not all(v is True for v in checks.values()):
             raise LaunchStop(name)
+        return evidence
 
-    def unit_stage(unit, accepted):
-        checks, evidence, caught = run_unit(unit, logs, origin)
-        try:
-            stage(unit.name, checks, evidence)
-        except LaunchStop:
-            if caught is not None:
-                raise caught from None
-            raise
-        stage(f"{unit.name} result", accepted())
+    def own(name, deadline, function):
+        return stage(name, *bounded(function, deadline, origin))["detail"]
 
     try:
-        stage("preflight", preflight(args, out))
+        own("preflight", budget.preflight, lambda: (preflight(args, out), {}))
         out.parent.mkdir(exist_ok=True)
-        unit_stage(run, lambda: run_accepted(args, out))
-        unit_stage(verify, lambda: verify_accepted(out, logs / f"{verify.name}.out"))
-        stage("after", identities(args))
-        stage("collect", *collect(out, args.collect))
+        stage(run.name, *run_unit(run, logs, origin))
+        found = own(
+            f"{run.name} result", budget.verify, lambda: run_accepted(args, out)
+        )["files"]
+        stage(verify.name, *run_unit(verify, logs, origin))
+        log = logs / f"{verify.name}.out"
+        own(
+            f"{verify.name} result",
+            budget.collect,
+            lambda: verify_accepted(out, log, found),
+        )
+        own("after", budget.collect, lambda: (identities(args), {}))
+        own("collect", budget.collect, lambda: collect(out, args.collect, found))
+        publishing = True
+        own("publish", budget.collect, lambda: publish(args.collect, found))
         end = spent(origin)
         stage(
             "budget",
-            {"everything ended within the budget": before(total, end)},
+            {"everything ended within the budget": before(budget.total, end)},
             {"raw_seconds": end},
         )
         record["status"] = "PASS"
     except BaseException as error:
         record["error"] = repr(error)
+        if publishing:
+            record["copy"] = withdraw(args.collect)
         raise
     finally:
         record["raw_seconds"] = spent(origin)
         save(logs / "launch.json", record)
     end = spent(origin)
-    if not before(total, end):  # writing the record itself took too long
+    if not before(budget.total, end):  # writing the record itself took too long
         record |= {"status": "STOP", "stage": "record", "raw_seconds": end}
+        record["copy"] = withdraw(args.collect)
         save(logs / "launch.json", record, "w")
         raise LaunchStop("record")
     return record
@@ -340,7 +484,7 @@ def main(argv=None) -> int:
         return 0 if good else 1
     budget = PRODUCTION
     if args.command == "rehearse":
-        budget = Budget(args.run_deadline, REHEARSAL.verify, REHEARSAL.total)
+        budget = replace(REHEARSAL, run=args.run_deadline)
 
     def interrupted(number, _frame):
         raise SystemExit(f"launcher received signal {number}")
@@ -349,7 +493,7 @@ def main(argv=None) -> int:
         signal.signal(number, interrupted)
     run, verify, out, logs = units(args, budget)
     try:
-        done = launch(args, run, verify, out, logs, budget.total)
+        done = launch(args, run, verify, out, logs, budget)
     except LaunchStop as error:
         print(f"STOP at {error}; see {logs}/launch.json. No retry.", file=sys.stderr)
         return 1
