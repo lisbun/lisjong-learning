@@ -20,6 +20,14 @@ from .discard_policy import C0, C2, C3, V1, V2, DiscardPolicy, Version, check_mo
 
 MAX_RESPONSE = 8192
 
+# The opt-in fit mode of Issue #25 (src/batch.rs), and what its record must satisfy.
+POLISH = "newton-polish-v1"
+RESOLUTION = 1e-14
+MAX_RISE = 1e-13
+MAX_POLISH = 5
+MIN_CREEP = 5
+TOLERANCE = 1e-9
+
 
 class WorkerError(RuntimeError):
     """The worker broke the protocol, exited, or exceeded a limit. Never retried."""
@@ -312,6 +320,7 @@ def fit_model(
     usage: dict | None = None,
     version: Version = V1,
     stats: dict | None = None,
+    solver: str | None = None,
 ) -> bytes:
     """Run `fit` once on the exact rows and return the new model bytes.
 
@@ -325,6 +334,10 @@ def fit_model(
     record; it must be exact and, if `stats` is a dict, is stored there (iterations,
     backtracks, objective, max_gradient). v1 / v2 output stays discarded.
 
+    `solver` is None for the Issue #19 fit. `POLISH` selects the batch mode that may
+    finish a descent stalled on rounding; its `FIT2` record is checked and stored the same
+    way. No other mode exists, and nothing switches to it by itself.
+
     The child writes into a private directory; `path` appears only after a clean exit
     and is never replaced. CPU and address-space limits (Linux) are set on the child
     before any input is sent; the worker does no work until it reads its rows.
@@ -335,6 +348,8 @@ def fit_model(
     if version not in (V1, V2, C0, C2, C3):
         raise ValueError("unknown worker protocol version")
     batch = version in (C0, C2, C3)
+    if solver is not None and not (batch and solver == POLISH):
+        raise ValueError("unknown solver mode for this version")
     if any(not r.startswith(version.label) or not r.endswith(b"\n") for r in rows):
         raise ValueError("training rows must be newline-terminated rows of the version")
     if path.exists():
@@ -347,7 +362,13 @@ def fit_model(
     ):
         staged = Path(private, "model")
         proc = subprocess.Popen(
-            [*worker, version.fit_command, os.fspath(staged), str(len(rows))],
+            [
+                *worker,
+                version.fit_command,
+                os.fspath(staged),
+                str(len(rows)),
+                *([solver] if solver else []),
+            ],
             stdin=subprocess.PIPE,
             stdout=stdout if batch else subprocess.DEVNULL,
             stderr=stderr,
@@ -390,7 +411,8 @@ def fit_model(
             raise WorkerError("fit produced an unexpected model encoding")
         if batch:
             stdout.seek(0)
-            record = parse_fit_record(stdout.read(MAX_RESPONSE + 1))
+            parse = parse_polish_record if solver else parse_fit_record
+            record = parse(stdout.read(MAX_RESPONSE + 1))
             if stats is not None:
                 stats.update(record)
         os.link(staged, path)  # fails if path exists; never overwrites
@@ -423,3 +445,94 @@ def parse_fit_record(data: bytes) -> dict:
     if not all(map(math.isfinite, (record["objective"], record["max_gradient"]))):
         raise WorkerError("fit produced an unexpected record")
     return record
+
+
+def _numbers(value: str) -> list[float]:
+    """The comma-joined finite numbers of a `FIT2` list, `-` for none."""
+    out = [] if value == "-" else [float(v) for v in value.split(",")]
+    if not all(map(math.isfinite, out)):
+        raise ValueError
+    return out
+
+
+def parse_polish_record(data: bytes) -> dict:
+    """The exact `FIT2` line of a `newton-polish-v1` fit, with its conditions checked."""
+    names = (
+        "solver",
+        "stalled",
+        "iterations",
+        "backtracks",
+        "updates",
+        "predicted",
+        "gradients",
+        "objectives",
+        "objective",
+        "max_gradient",
+    )
+    bad = WorkerError("fit produced an unexpected record")
+    if len(data) > MAX_RESPONSE or data.count(b"\n") != 1 or not data.endswith(b"\n"):
+        raise bad
+    label, *fields = data[:-1].decode("ascii", "replace").split(" ")
+    pairs = [f.partition("=") for f in fields]
+    if label != "FIT2" or tuple(name for name, _, _ in pairs) != names:
+        raise bad
+    record = {name: value for name, _, value in pairs}
+    try:
+        for name in ("iterations", "backtracks", "updates"):
+            value = record[name]
+            record[name] = int(value)
+            if str(record[name]) != value or record[name] < 0:
+                raise ValueError
+        for name in ("predicted", "gradients", "objectives"):
+            record[name] = _numbers(record[name])
+        for name in ("objective", "max_gradient"):
+            (record[name],) = _numbers(record[name])
+    except ValueError:
+        raise bad from None
+    if not polish_record_holds(record):
+        raise bad
+    return record
+
+
+def polish_record_holds(r: dict) -> bool:
+    """The conditions of the mode, recomputed from a record's own numbers."""
+    steps, g, f = r["predicted"], r["gradients"], r["objectives"]
+    if r["solver"] != POLISH or not 0 <= r["max_gradient"] <= TOLERANCE:
+        return False
+    if r["stalled"] == "none":
+        return r["updates"] == 0 and steps == g == f == []
+    return (
+        r["stalled"] in ("line-search", "iterations")
+        and 1 <= r["updates"] <= MAX_POLISH
+        and len(steps) == r["updates"]
+        and len(g) == len(f) == r["updates"] + 1
+        and all(0 < q <= RESOLUTION * max(1, abs(v)) for q, v in zip(steps, f))
+        and all(a > b for a, b in zip(g, g[1:]))
+        and min(g[:-1]) > TOLERANCE
+        and all(v - f[0] <= MAX_RISE * max(1, abs(f[0])) for v in f)
+        and (f[-1], g[-1]) == (r["objective"], r["max_gradient"])
+    )
+
+
+def check_fit(
+    worker: Sequence[str], model: Path, rows: Sequence[bytes], *, timeout: float
+) -> dict:
+    """Objective and largest gradient of a saved batch model on its rows. Never fits."""
+    done = subprocess.run(
+        [*worker, "check-fit", os.fspath(model), str(len(rows))],
+        input=b"".join(rows),
+        capture_output=True,
+        timeout=timeout,
+        env=_environment(),
+    )
+    if done.returncode != 0:
+        detail = done.stderr[:512].decode("ascii", "replace").strip()
+        raise WorkerError(f"check-fit exited with status {done.returncode}: {detail}")
+    head, *fields = done.stdout.decode("ascii", "replace").removesuffix("\n").split(" ")
+    pairs = [f.partition("=") for f in fields]
+    if head != "CHECK1" or [n for n, _, _ in pairs] != ["objective", "max_gradient"]:
+        raise WorkerError("check-fit produced an unexpected record")
+    try:
+        return {name: _numbers(value)[0] for name, _, value in pairs}
+    except (ValueError, IndexError):
+        raise WorkerError("check-fit produced an unexpected record") from None

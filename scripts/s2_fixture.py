@@ -7,12 +7,14 @@ for the real games: `compare_s2.run` refuses them under the fixed config.
 
     python -m scripts.s2_fixture build ROOT WORKER [--full]
     python -m scripts.s2_fixture rehearse ROOT OUT WORKER
+    python -m scripts.s2_fixture verify ROOT OUT WORKER
 """
 
 import argparse
 import gzip
 import importlib
 import json
+import platform
 import random
 import sys
 import uuid
@@ -40,9 +42,8 @@ from scripts.diagnose_ukeire import _git
 from scripts.initial10 import events_for
 
 HONORS = "ESWNPFC"
-# Deals for which all 13 fits of the small fixture converge. The batch Newton fit of #19
-# can stop on rounding when its last gradient lands just above the tolerance
-# (docs/s2-teacher-volume.md); other seeds do that on sets as small as these.
+# Deals for which all 13 fits of the small fixture converge without the polish, so that the
+# two solver modes can be compared on it (docs/s2-teacher-volume.md).
 SEED = 3
 ENDED = "2026-12-13 01:02:03"
 ACQUIRED = "2026-12-13T21:00:00.000001+00:00"
@@ -252,6 +253,7 @@ def expected_here(model: bytes, rows, per_game, root: Path, worker) -> s2.Expect
     return replace(
         s2.Expected(),
         arena_revision=_git(arena, "rev-parse", "HEAD"),
+        python=platform.python_version(),
         riichienv=version("riichienv"),
         lisjong_revision=_lisjong_native.SOURCE_REVISION,
         native_extension=digest(extension),
@@ -329,6 +331,7 @@ def load_config(root: Path) -> s2.Config:
         "expected": s2.Expected,
         "data": data.DataPlan,
         "limits": s2.Limits,
+        "solver": s2.Solver,
         "rule": stats.Rule,
     }
     return s2.Config(
@@ -356,7 +359,7 @@ def rehearse(root: Path, out: Path, worker, config: s2.Config, **kw) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("build", "rehearse"))
+    parser.add_argument("command", choices=("build", "rehearse", "verify"))
     parser.add_argument("paths", nargs="+")
     parser.add_argument("--full", action="store_true")
     args = parser.parse_args(argv)
@@ -366,11 +369,11 @@ def main(argv=None) -> int:
         return 0
     root, out = (Path(p).resolve() for p in paths)
     config = load_config(root)
-    found = s2.check_cgroup(config.limits)  # the real run checks this itself
-    result = rehearse(root, out, (worker,), config)
-    print(json.dumps({"cgroup": found, "status": result["status"]}))
-    print(json.dumps(s2.verify(out, (worker,), config)))
-    print("cgroup peak", s2.cgroup_peak(found))
+    if args.command == "verify":
+        print(json.dumps(s2.verify(out, (worker,), config)))
+        return 0
+    result = rehearse(root, out, (worker,), config, check_cgroup=True)
+    print(json.dumps({"status": result["status"], "polished": result["polished_fits"]}))
     return 0
 
 

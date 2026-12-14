@@ -63,20 +63,12 @@ fn fit_v2(input: impl BufRead, path: &Path, expected: usize) -> io::Result<()> {
 /// stdout as `FIT1 iterations=.. backtracks=.. objective=.. max_gradient=..`.
 fn fit_batch(
     kind: Kind,
-    mut input: impl BufRead,
+    input: impl BufRead,
     path: &Path,
     expected: usize,
     mut output: impl Write,
 ) -> io::Result<()> {
-    let mut data = Vec::with_capacity(expected);
-    for _ in 0..expected {
-        let line = row_limited(&mut input, kind.max_row())?
-            .ok_or_else(|| io::Error::new(InvalidData, "missing training row"))?;
-        data.push(batch::example(kind, &line)?);
-    }
-    if expected == 0 || row_limited(&mut input, kind.max_row())?.is_some() {
-        return Err(io::Error::new(InvalidData, "invalid training row count"));
-    }
+    let data = batch_rows(kind, input, expected)?;
     let (model, fit) = batch::Model::fit(kind, &data)?;
     let encoded = model.encode();
     batch::Model::decode(&encoded)?;
@@ -89,6 +81,68 @@ fn fit_batch(
         fit.iterations, fit.backtracks, fit.objective, fit.max_gradient
     )?;
     output.flush()
+}
+
+/// The same fit in the explicit `newton-polish-v1` mode (Issue #25), with a `FIT2` record.
+/// The weights are evaluated once more from their saved form before the file is created.
+fn fit_batch_polish(
+    kind: Kind,
+    input: impl BufRead,
+    path: &Path,
+    expected: usize,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let data = batch_rows(kind, input, expected)?;
+    let (model, fit, record) = batch::Model::fit_polish(kind, &data)?;
+    let encoded = model.encode();
+    let again = batch::Model::decode(&encoded)?.stationarity(&data)?;
+    if again != (fit.objective, fit.max_gradient) || again.1 > batch::TOLERANCE {
+        return Err(io::Error::new(
+            InvalidData,
+            "the saved weights do not reproduce the converged fit",
+        ));
+    }
+    let mut file = File::create_new(path)?;
+    writeln!(file, "{encoded}")?;
+    file.sync_all()?;
+    writeln!(output, "{record}")?;
+    output.flush()
+}
+
+/// `CHECK1 objective=.. max_gradient=..` of a saved batch model on its training rows.
+/// Evaluates once; never fits and never writes a file.
+fn check_fit(
+    model: &str,
+    input: impl BufRead,
+    expected: usize,
+    mut output: impl Write,
+) -> io::Result<()> {
+    let model = batch::Model::decode(model)?;
+    let data = batch_rows(model.kind(), input, expected)?;
+    let (objective, max_gradient) = model.stationarity(&data)?;
+    writeln!(
+        output,
+        "CHECK1 objective={objective} max_gradient={max_gradient}"
+    )?;
+    output.flush()
+}
+
+/// Exactly `expected` training rows of the kind, and nothing after them.
+fn batch_rows(
+    kind: Kind,
+    mut input: impl BufRead,
+    expected: usize,
+) -> io::Result<Vec<batch::Example>> {
+    let mut data = Vec::with_capacity(expected);
+    for _ in 0..expected {
+        let line = row_limited(&mut input, kind.max_row())?
+            .ok_or_else(|| io::Error::new(InvalidData, "missing training row"))?;
+        data.push(batch::example(kind, &line)?);
+    }
+    if expected == 0 || row_limited(&mut input, kind.max_row())?.is_some() {
+        return Err(io::Error::new(InvalidData, "invalid training row count"));
+    }
+    Ok(data)
 }
 
 fn serve_batch(
@@ -164,10 +218,11 @@ fn main() -> io::Result<()> {
                 .ok_or_else(|| io::Error::new(InvalidData, "invalid row count"))?;
             fit_v2(input, Path::new(path), expected)
         }
-        [cmd, path, count]
-            if cmd == "fit-batch-local"
+        [cmd, path, count, mode @ ..]
+            if (cmd == "fit-batch-local"
                 || cmd == "fit-batch-semantic"
-                || cmd == "fit-batch-semantic-v2" =>
+                || cmd == "fit-batch-semantic-v2")
+                && (mode.is_empty() || (mode.len() == 1 && mode[0] == batch::POLISH)) =>
         {
             let kind = if cmd == "fit-batch-local" {
                 Kind::Local
@@ -180,13 +235,26 @@ fn main() -> io::Result<()> {
                 .to_str()
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| io::Error::new(InvalidData, "invalid row count"))?;
-            fit_batch(kind, input, Path::new(path), expected, io::stdout().lock())
+            let (path, output) = (Path::new(path), io::stdout().lock());
+            if mode.is_empty() {
+                fit_batch(kind, input, path, expected, output)
+            } else {
+                fit_batch_polish(kind, input, path, expected, output)
+            }
+        }
+        [cmd, path, count] if cmd == "check-fit" => {
+            let expected = count
+                .to_str()
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| io::Error::new(InvalidData, "invalid row count"))?;
+            let model = std::fs::read_to_string(path)?;
+            check_fit(&model, input, expected, io::stdout().lock())
         }
         [cmd] if cmd == "score" => score(input, io::stdout().lock()),
         [cmd] if cmd == "features" => features(input, io::stdout().lock()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | fit-batch-local NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic-v2 NEW_MODEL_PATH ROW_COUNT | score | features",
+            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | fit-batch-local NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic-v2 NEW_MODEL_PATH ROW_COUNT | (a fit-batch command) newton-polish-v1 | check-fit MODEL_PATH ROW_COUNT | score | features",
         )),
     }
 }
