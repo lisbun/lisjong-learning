@@ -102,6 +102,9 @@ V2 = Version(b"T2 ", b"D2 ", b"discard-linear-v2 ", "fit-v2")
 # shape only); C2 adds eleven host-computed semantic columns. Offline comparison only.
 C0 = Version(b"T1 ", b"D1 ", b"discard-batch-local-v1 ", "fit-batch-local")
 C2 = Version(b"T3 ", b"D3 ", b"discard-batch-semantic-v1 ", "fit-batch-semantic")
+# Issue #25: C2 plus one column, `tanyao_gap` (adapters.tanyao_features). Offline only;
+# the one-player host and the play path accept neither its requests nor its models.
+C3 = Version(b"T4 ", b"D4 ", b"discard-batch-semantic-v2 ", "fit-batch-semantic-v2")
 
 
 def _kind(tile_type: TileType) -> int:

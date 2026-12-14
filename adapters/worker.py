@@ -16,7 +16,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from .discard_policy import C0, C2, V1, V2, DiscardPolicy, Version, check_model
+from .discard_policy import C0, C2, C3, V1, V2, DiscardPolicy, Version, check_model
 
 MAX_RESPONSE = 8192
 
@@ -321,9 +321,9 @@ def fit_model(
     If `usage` is a dict, it receives the child's CPU seconds and peak RSS
     (see usage_summary), also when the fit fails or is stopped.
 
-    The batch versions C0 / C2 (Issue #19) also print one `FIT1` record; it must be
-    exact and, if `stats` is a dict, is stored there (iterations, backtracks, objective,
-    max_gradient). v1 / v2 output stays discarded.
+    The batch versions C0 / C2 (Issue #19) and C3 (Issue #25) also print one `FIT1`
+    record; it must be exact and, if `stats` is a dict, is stored there (iterations,
+    backtracks, objective, max_gradient). v1 / v2 output stays discarded.
 
     The child writes into a private directory; `path` appears only after a clean exit
     and is never replaced. CPU and address-space limits (Linux) are set on the child
@@ -332,9 +332,9 @@ def fit_model(
     path = Path(path)
     if not rows or timeout <= 0:
         raise ValueError("training rows and a positive timeout are required")
-    if version not in (V1, V2, C0, C2):
+    if version not in (V1, V2, C0, C2, C3):
         raise ValueError("unknown worker protocol version")
-    batch = version in (C0, C2)
+    batch = version in (C0, C2, C3)
     if any(not r.startswith(version.label) or not r.endswith(b"\n") for r in rows):
         raise ValueError("training rows must be newline-terminated rows of the version")
     if path.exists():
