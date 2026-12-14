@@ -6,6 +6,7 @@ real run needs it too) and are skipped without one. Linux only.
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -362,6 +363,26 @@ class UnitTests(unittest.TestCase):
         self.assertTrue((self.out / "result.json").is_file())
         self.nothing_left("run")
 
+    def test_a_stage_without_time_left_is_never_started(self):
+        late = self.unit("run", RUN, self.out, "completed", "10", deadline=0.0)
+        saved = self.stopped("run", run=late)
+        evidence = saved["stages"][late.name]["evidence"]
+        self.assertEqual(
+            evidence["watch"]["stop_reason"], "no time left before the start"
+        )
+        self.assertNotIn("systemd_run", evidence)
+        self.assertFalse(self.out.exists())
+        self.nothing_left("run")
+        # The verification shares the origin: here the run has used its time up.
+        self.logs = self.tmp / "logs2"
+        late = self.unit("verify", VERIFY, self.out, "yes", deadline=1.0)
+        saved = self.stopped("verify", verify=late)
+        evidence = saved["stages"][late.name]["evidence"]
+        self.assertGreater(evidence["raw_before_start"], 1)
+        self.assertNotIn("systemd_run", evidence)
+        self.assertFalse((self.logs / f"{late.name}.out").exists())
+        self.nothing_left("verify")
+
     def test_one_budget_covers_both_stages(self):
         verify = self.unit("verify", "import time; time.sleep(60)", deadline=6.0)
         saved = self.stopped("verify", verify=verify)
@@ -427,6 +448,121 @@ sys.exit(4)
         unit = self.unit("run", code, self.tmp / "in", read_only=[self.tmp / "in"])
         _, e, _ = sl.run_unit(unit, self.logs, sl.clocks())
         self.assertEqual(e["systemd_run"]["exit"], 0)
+
+
+class BudgetTests(unittest.TestCase):
+    """The end of a launch, with stand-ins for both units and a clock that can jump."""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.out, self.logs = self.tmp / "o/out", self.tmp / "evidence/rehearse"
+        self.jump = 0.0
+        real = sl.clocks
+
+        def clocks():
+            if self.jump is None:
+                raise OSError("clock unavailable")
+            sample = real()
+            return {**sample, "raw": sample["raw"] + self.jump}
+
+        def run_unit(unit, logs, origin):
+            self.out.mkdir(parents=True, exist_ok=True)
+            return {"ok": True}, {"slice": {"after": {"memory.peak": "1"}}}, None
+
+        for name, stand_in in (
+            ("clocks", clocks),
+            ("run_unit", run_unit),
+            ("run_accepted", lambda out: {"ok": True}),
+            ("verify_accepted", lambda out, log: {"ok": True}),
+        ):
+            self.enterContext(patch.object(sl, name, stand_in))
+
+    def unit(self, name):
+        return sl.Unit(name, [], 60.0, 60)
+
+    def launch(self, during_after=0.0):
+        def after():
+            self.jump = during_after
+            return {"ok": True}
+
+        first = lambda: {"ok": True}  # noqa: E731
+        units = self.unit("run"), self.unit("verify")
+        return sl.launch(*units, self.out, self.logs, first, after)
+
+    def again(self):
+        """Forget the last launch, for the next subtest."""
+        self.jump = 0.0
+        shutil.rmtree(self.logs)
+        shutil.rmtree(self.out)
+
+    def saved(self):
+        return json.loads((self.logs / "launch.json").read_text())
+
+    def test_time_spent_by_the_last_checks_counts(self):
+        for jump in (1800.0, 1801.0, None, -5.0):  # None: the clock cannot be read
+            with self.subTest(jump):
+                with self.assertRaisesRegex(sl.LaunchStop, "budget"):
+                    self.launch(jump)
+                saved = self.saved()
+                self.assertEqual((saved["status"], saved["stage"]), ("STOP", "budget"))
+                self.assertTrue(saved["stages"]["after"]["checks"]["ok"])
+                if jump and jump > 0:
+                    self.assertGreaterEqual(saved["raw_seconds"], jump)
+                self.again()
+
+    def test_an_end_just_inside_the_budget_passes(self):
+        done = self.launch(1795.0)
+        self.assertEqual(done["status"], "PASS")
+        self.assertEqual(self.saved(), done)
+        self.assertTrue(1795 <= done["raw_seconds"] < 1800)
+
+    def test_time_spent_by_writing_the_record_counts(self):
+        real = sl.save
+        for jump in (1800.0, None):
+            with self.subTest(jump):
+
+                def slow(*args, jump=jump):
+                    real(*args)
+                    self.jump = jump
+
+                with (
+                    patch.object(sl, "save", slow),
+                    self.assertRaisesRegex(sl.LaunchStop, "record"),
+                ):
+                    self.launch()
+                saved = self.saved()
+                self.assertEqual((saved["status"], saved["stage"]), ("STOP", "record"))
+                self.again()
+
+    def test_the_exit_code_follows_the_final_time(self):
+        words = ["rehearse", str(self.tmp), "--learning-revision", "L"]
+        words += ["--worker-sha256", "W", "--launcher-sha256", "X"]
+
+        for jump, code in ((1801.0, 1), (0.0, 0)):
+            calls = []
+
+            def identities(*args, jump=jump, calls=calls):
+                calls.append(1)
+                self.jump = jump if len(calls) == 2 else 0.0  # 2: after the units
+                return {"ok": True}
+
+            with (
+                self.subTest(jump),
+                patch.object(sl, "identities", identities),
+                patch.object(sl, "on_mains", lambda: True),
+                patch.object(
+                    sl,
+                    "units",
+                    lambda args: (self.unit("run"), self.unit("verify"), self.out),
+                ),
+                patch.object(sl.signal, "signal"),
+                patch("builtins.print") as said,
+            ):
+                self.assertEqual(sl.main(words), code)
+                self.assertEqual(len(calls), 2)
+                text = "".join(map(str, said.call_args_list))
+                self.assertEqual("PASS" in text, code == 0)
+            self.again()
 
 
 class CommandTests(unittest.TestCase):

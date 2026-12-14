@@ -76,6 +76,19 @@ def clocks() -> dict:
     }
 
 
+def spent(origin: dict) -> float | None:
+    """RAW seconds since the launch, or None when the clock cannot be read."""
+    try:
+        return clocks()["raw"] - origin["raw"]
+    except OSError:
+        return None
+
+
+def before(deadline: float, elapsed: float | None) -> bool:
+    """Strictly inside the time; an unreadable or backward clock is not."""
+    return elapsed is not None and 0 <= elapsed < deadline
+
+
 def ctl(*argv, timeout=30) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["systemctl", "--user", *argv], capture_output=True, text=True, timeout=timeout
@@ -438,10 +451,16 @@ def run_unit(unit: Unit, logs: Path, origin: dict, *, fault=None, sampled=None):
     }
     watch = unit_watch(service, cgroup, unit.deadline, client, origin, fault)
     try:
-        process = client["process"] = subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-        )
-        while process.poll() is None:
+        # The last look at the clock before the start: a stage out of time never begins.
+        e["raw_before_start"] = spent(origin)
+        if not before(unit.deadline, e["raw_before_start"]):
+            watch.latch("no time left before the start")
+        if watch.reason is None:
+            client["process"] = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+            )
+        process = client["process"]
+        while process is not None and process.poll() is None:
             watch.check()
             if sampled is not None:
                 sampled(cgroup)
@@ -515,16 +534,17 @@ def verify_accepted(out: Path, log: Path) -> dict:
     }
 
 
-def save(path: Path, document) -> None:
-    with open(path, "x") as handle:
+def save(path: Path, document, mode="x") -> None:
+    with open(path, mode) as handle:
         json.dump(document, handle, indent=2, sort_keys=True)
         handle.write("\n")
 
 
-def launch(run: Unit, verify: Unit, out: Path, logs: Path, before, after) -> dict:
-    """Preflight, run, verify; stops at the first condition that does not hold.
+def launch(run: Unit, verify: Unit, out: Path, logs: Path, first, after) -> dict:
+    """Preflight (`first`), run, verify, `after`; stops at the first condition that fails.
 
-    `logs` must be new: it is the latch that makes this the only start.
+    `logs` must be new: it is the latch that makes this the only start. The total time is
+    judged after the last check and once more after the record was written.
     """
     logs.mkdir(parents=True)
     origin = clocks()
@@ -537,7 +557,7 @@ def launch(run: Unit, verify: Unit, out: Path, logs: Path, before, after) -> dic
         return bool(checks) and all(v is True for v in checks.values())
 
     try:
-        if not stage("preflight", {**before(), "output is new": not out.exists()}):
+        if not stage("preflight", {**first(), "output is new": not out.exists()}):
             raise LaunchStop("preflight")
         out.parent.mkdir(exist_ok=True)
         for unit, accepted in (
@@ -554,17 +574,24 @@ def launch(run: Unit, verify: Unit, out: Path, logs: Path, before, after) -> dic
             p.name: {"sha256": digest(p), "bytes": p.stat().st_size}
             for p in sorted(out.iterdir())
         }
-        end = clocks()["raw"] - origin["raw"]
-        checks = {**after(), "collected within the budget": 0 < end < TOTAL}
-        if not stage("after", checks, {"files": files, "raw_seconds": end}):
+        if not stage("after", after(), {"files": files}):
             raise LaunchStop("after")
+        end = spent(origin)
+        checks = {"everything ended within the budget": before(TOTAL, end)}
+        if not stage("budget", checks, {"raw_seconds": end}):
+            raise LaunchStop("budget")
         document["status"] = "PASS"
     except BaseException as error:
         document["error"] = repr(error)
         raise
     finally:
-        document["raw_seconds"] = clocks()["raw"] - origin["raw"]
+        document["raw_seconds"] = spent(origin)
         save(logs / "launch.json", document)
+    end = spent(origin)
+    if not before(TOTAL, end):  # writing the record itself took too long
+        document |= {"status": "STOP", "stage": "record", "raw_seconds": end}
+        save(logs / "launch.json", document, "w")
+        raise LaunchStop("record")
     return document
 
 
