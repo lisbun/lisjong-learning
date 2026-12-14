@@ -64,6 +64,8 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [Issue #22](https://github.com/lisbun/lisjong-learning/issues/22) の[一人麻雀による門前手組みの最小評価のLearning側](docs/one-player.md)（C2・C0・Eの3方策、共通出口方策X、G判定の解析記録、実行host向けの [host_one_player.py](adapters/host_one_player.py)）は、`cargo build --locked` の後に `python -B -m unittest -v adapters.test_one_player` で試験する。一人麻雀の実行・採点・集計は Arena #637 が持ち、実モデルでの評価はまだ行っていない。
 
+[Issue #25](https://github.com/lisbun/lisjong-learning/issues/25) の[強豪botの教師・データ量・断么九距離1列の比較（S2）](docs/s2-teacher-volume.md)は、`cargo test --locked`、`cargo build --locked` の後に `python -B -m unittest -v adapters.test_tanyao_features scripts.test_compare_s2` で試験する。lisjong #400 以降の `lisjong` と、Arenaの `src` をPYTHONPATHに加える。C3はオフラインの比較専用で、**実データでの学習と評価はまだ行っていない**。
+
 ## 変更の検査
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。

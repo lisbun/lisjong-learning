@@ -34,6 +34,20 @@ fn zero_semantic(request: &str) -> String {
     semantic(request, &vec![ZERO; n])
 }
 
+/// The C3 form of a C2 request: one more column per candidate, in ID order.
+fn tanyao(request: &str, extra: impl Fn(usize) -> &'static str) -> String {
+    let mut fields: Vec<String> = request
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .collect();
+    fields[0] = "D4".to_string();
+    for (i, f) in fields.iter_mut().skip(4).enumerate() {
+        f.push(',');
+        f.push_str(extra(i));
+    }
+    fields.join(" ")
+}
+
 /// A small, non-separable set: the same requests with several teachers.
 fn rows(kind: Kind) -> Vec<String> {
     let requests = [
@@ -70,6 +84,11 @@ fn rows(kind: Kind) -> Vec<String> {
             let r = match kind {
                 Kind::Local => format!("T1 {label} {request}"),
                 Kind::Semantic => format!("T3 {label} {}", semantic(request, cols)),
+                Kind::Tanyao => {
+                    let c2 = semantic(request, cols);
+                    let c3 = tanyao(&c2, |i| if i % 3 == 1 { "0.5" } else { "0" });
+                    format!("T4 {label} {c3}")
+                }
             };
             out.push(r);
         }
@@ -155,6 +174,61 @@ fn semantic_columns_follow_the_ids_exactly() {
 }
 
 #[test]
+fn c3_is_c2_plus_one_column_and_never_reads_c2_rows() {
+    let c2 = zero_semantic(LOCAL);
+    let c3 = tanyao(&c2, |i| if i == 2 { "0.5" } else { "0" });
+    let a = parse(Kind::Semantic, &c2).unwrap();
+    let b = parse(Kind::Tanyao, &c3).unwrap();
+    for (i, ((id, x), (id3, x3))) in a.iter().zip(&b).enumerate() {
+        assert_eq!((id, x3.len()), (id3, 20));
+        assert_eq!(&x3[..19], x.as_slice());
+        assert_eq!(x3[19], if i == 2 { 0.5 } else { 0.0 });
+    }
+    let two = tanyao(&c2, |_| "0,0");
+    let high = tanyao(&c2, |_| "1.5");
+    for (kind, bad) in [
+        (Kind::Tanyao, c2.clone()),
+        (Kind::Tanyao, c2.replacen("D3", "D4", 1)), // eleven columns
+        (Kind::Tanyao, two),
+        (Kind::Tanyao, high),
+        (Kind::Semantic, c3.clone()),
+        (Kind::Semantic, c3.replacen("D4", "D3", 1)), // twelve columns
+        (Kind::Local, c3.clone()),
+    ] {
+        assert!(parse(kind, &bad).is_err(), "{kind:?} {bad}");
+    }
+    assert!(example(Kind::Tanyao, &format!("T4 68 {c3}")).is_ok());
+    assert!(example(Kind::Tanyao, &format!("T3 68 {c3}")).is_err());
+    assert!(example(Kind::Semantic, &format!("T3 68 {c3}")).is_err());
+}
+
+#[test]
+fn a_zero_tanyao_column_nests_the_c2_fit() {
+    let c2 = rows(Kind::Semantic);
+    let zero: Vec<String> = c2
+        .iter()
+        .map(|r| {
+            let (label, request) = r.strip_prefix("T3 ").unwrap().split_once(' ').unwrap();
+            format!("T4 {label} {}", tanyao(request, |_| "0"))
+        })
+        .collect();
+    let a = newton(
+        &examples(Kind::Semantic, &c2),
+        vec![0.0; 19],
+        MAX_ITERATIONS,
+    )
+    .unwrap();
+    let b = newton(
+        &examples(Kind::Tanyao, &zero),
+        vec![0.0; 20],
+        MAX_ITERATIONS,
+    )
+    .unwrap();
+    assert_eq!(b.weights[..19], a.weights[..]); // the same arithmetic, bit for bit
+    assert_eq!(b.weights[19], 0.0);
+}
+
+#[test]
 fn training_rows_need_the_exact_teacher_and_own_label() {
     let ok = format!("T3 68 {}", zero_semantic(LOCAL));
     assert!(example(Kind::Semantic, &ok).is_ok());
@@ -172,7 +246,7 @@ fn training_rows_need_the_exact_teacher_and_own_label() {
 
 #[test]
 fn newton_converges_with_the_regularised_optimum() {
-    for kind in [Kind::Local, Kind::Semantic] {
+    for kind in [Kind::Local, Kind::Semantic, Kind::Tanyao] {
         let data = examples(kind, &rows(kind));
         let fit = newton(&data, vec![0.0; kind.dims()], MAX_ITERATIONS).unwrap();
         assert!(fit.max_gradient <= TOLERANCE, "{kind:?}");
@@ -192,7 +266,7 @@ fn newton_converges_with_the_regularised_optimum() {
 
 #[test]
 fn row_order_and_start_do_not_change_the_fit_beyond_tolerance() {
-    for kind in [Kind::Local, Kind::Semantic] {
+    for kind in [Kind::Local, Kind::Semantic, Kind::Tanyao] {
         let forward = rows(kind);
         let mut backward = forward.clone();
         backward.reverse();
@@ -352,6 +426,9 @@ fn models_encode_exactly_and_reject_other_shapes() {
     for bad in [
         format!("discard-batch-local-v1 {}", ["0"; 9].join(" ")),
         format!("discard-batch-semantic-v1 {}", ["0"; 8].join(" ")),
+        format!("discard-batch-semantic-v1 {}", ["0"; 20].join(" ")),
+        format!("discard-batch-semantic-v2 {}", ["0"; 19].join(" ")),
+        format!("discard-batch-semantic-v3 {}", ["0"; 20].join(" ")),
         format!("discard-linear-v1 {}", ["0"; 8].join(" ")),
         format!("discard-batch-local-v1 NaN {}", ["0"; 7].join(" ")),
         format!("discard-batch-local-v1 1e7 {}", ["0"; 7].join(" ")),
@@ -373,7 +450,11 @@ fn ties_go_to_the_lowest_action_id() {
 
 #[test]
 fn cli_fit_writes_once_reports_and_scores_by_header() {
-    for (kind, name) in [(Kind::Local, "local"), (Kind::Semantic, "semantic")] {
+    for (kind, name) in [
+        (Kind::Local, "local"),
+        (Kind::Semantic, "semantic"),
+        (Kind::Tanyao, "tanyao"),
+    ] {
         let path = env::temp_dir().join(format!("lisjong-batch-{name}-{}.tmp", std::process::id()));
         let train = rows(kind)
             .iter()

@@ -58,7 +58,7 @@ fn fit_v2(input: impl BufRead, path: &Path, expected: usize) -> io::Result<()> {
     fit_version::<9>(input, path, expected)
 }
 
-/// Issue #19: the batch Newton fit of C0 (`T1` rows) or C2 (`T3` rows). The model file
+/// The batch Newton fit of C0 (`T1` rows), C2 (`T3`) or C3 (`T4`, Issue #25). The model file
 /// appears only after every row passes and the fit converged; the fit record follows on
 /// stdout as `FIT1 iterations=.. backtracks=.. objective=.. max_gradient=..`.
 fn fit_batch(
@@ -164,11 +164,17 @@ fn main() -> io::Result<()> {
                 .ok_or_else(|| io::Error::new(InvalidData, "invalid row count"))?;
             fit_v2(input, Path::new(path), expected)
         }
-        [cmd, path, count] if cmd == "fit-batch-local" || cmd == "fit-batch-semantic" => {
+        [cmd, path, count]
+            if cmd == "fit-batch-local"
+                || cmd == "fit-batch-semantic"
+                || cmd == "fit-batch-semantic-v2" =>
+        {
             let kind = if cmd == "fit-batch-local" {
                 Kind::Local
-            } else {
+            } else if cmd == "fit-batch-semantic" {
                 Kind::Semantic
+            } else {
+                Kind::Tanyao
             };
             let expected = count
                 .to_str()
@@ -180,7 +186,7 @@ fn main() -> io::Result<()> {
         [cmd] if cmd == "features" => features(input, io::stdout().lock()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | fit-batch-local NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic NEW_MODEL_PATH ROW_COUNT | score | features",
+            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | fit-batch-local NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic-v2 NEW_MODEL_PATH ROW_COUNT | score | features",
         )),
     }
 }

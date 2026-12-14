@@ -1,8 +1,9 @@
-//! Issue #19: one batch fit for both comparison models, C0 and C2. Offline only.
+//! Issue #19: one batch fit for the comparison models C0 and C2; Issue #25 adds C3.
 //!
 //! C0 reads the v1 `T1`/`D1` rows (the eight local-shape features, v1 arithmetic).
 //! C2 reads `T3`/`D3` rows: the same eight plus eleven host-computed semantic columns,
-//! one `id:c1,..,c11` field per legal action in ascending ID order. Both minimise the
+//! one `id:c1,..,c11` field per legal action in ascending ID order. C3 (Issue #25) reads
+//! `T4`/`D4` rows: the C2 fields with one more column, `tanyao_gap`. All minimise the
 //! row-mean softmax cross-entropy plus (LAMBDA/2)|w|^2 from zero with damped Newton
 //! steps: stable log-sum-exp, a Cholesky solve of the mean-NLL Hessian plus LAMBDA*I
 //! (no inverse), Armijo backtracking. Any failure stops; nothing is rescued. The v1/v2
@@ -18,6 +19,7 @@ pub(crate) const MAX_ITERATIONS: usize = 100;
 pub(crate) const MAX_BACKTRACKS: usize = 30;
 pub(crate) const ARMIJO: f64 = 1e-4;
 pub(crate) const SEMANTIC_COLUMNS: usize = 11;
+pub(crate) const TANYAO_COLUMNS: usize = SEMANTIC_COLUMNS + 1;
 const MAX_WEIGHT: f64 = 1e6;
 
 fn stop(message: &str) -> io::Error {
@@ -28,6 +30,7 @@ fn stop(message: &str) -> io::Error {
 pub(crate) enum Kind {
     Local,
     Semantic,
+    Tanyao,
 }
 
 impl Kind {
@@ -35,6 +38,7 @@ impl Kind {
         match self {
             Self::Local => "discard-batch-local-v1",
             Self::Semantic => "discard-batch-semantic-v1",
+            Self::Tanyao => "discard-batch-semantic-v2",
         }
     }
 
@@ -42,21 +46,28 @@ impl Kind {
         match self {
             Self::Local => "T1 ",
             Self::Semantic => "T3 ",
+            Self::Tanyao => "T4 ",
+        }
+    }
+
+    /// Host-computed columns per candidate, after the eight local-shape features.
+    const fn columns(self) -> usize {
+        match self {
+            Self::Local => 0,
+            Self::Semantic => SEMANTIC_COLUMNS,
+            Self::Tanyao => TANYAO_COLUMNS,
         }
     }
 
     pub(crate) const fn dims(self) -> usize {
-        match self {
-            Self::Local => 8,
-            Self::Semantic => 8 + SEMANTIC_COLUMNS,
-        }
+        8 + self.columns()
     }
 
     /// Longest accepted row, newline included. C0 keeps the v1 row limit.
     pub(crate) const fn max_row(self) -> u64 {
         match self {
             Self::Local => 1025,
-            Self::Semantic => 16385,
+            Self::Semantic | Self::Tanyao => 16385,
         }
     }
 
@@ -64,6 +75,7 @@ impl Kind {
         match header.split_ascii_whitespace().next() {
             Some(h) if h == Self::Local.model() => Some(Self::Local),
             Some(h) if h == Self::Semantic.model() => Some(Self::Semantic),
+            Some(h) if h == Self::Tanyao.model() => Some(Self::Tanyao),
             _ => None,
         }
     }
@@ -88,7 +100,8 @@ pub(crate) fn parse(kind: Kind, row: &str) -> Result<Candidates> {
             .into_iter()
             .map(|(id, x)| (id, x.to_vec()))
             .collect()),
-        (Kind::Semantic, ["D3", draw, hand, legal, columns @ ..]) => {
+        (Kind::Semantic, ["D3", draw, hand, legal, columns @ ..])
+        | (Kind::Tanyao, ["D4", draw, hand, legal, columns @ ..]) => {
             // The host writes ascending canonical IDs and one column field per ID.
             let ids = list(legal)?;
             let canonical: Vec<_> = ids.iter().map(u8::to_string).collect();
@@ -106,7 +119,7 @@ pub(crate) fn parse(kind: Kind, row: &str) -> Result<Candidates> {
                     return Err(invalid());
                 }
                 let values = values.split(',').map(unit).collect::<Result<Vec<_>>>()?;
-                if values.len() != SEMANTIC_COLUMNS {
+                if values.len() != kind.columns() {
                     return Err(invalid());
                 }
                 let mut v = x.to_vec();
