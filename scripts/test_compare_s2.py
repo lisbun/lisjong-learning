@@ -368,6 +368,43 @@ class PlanTests(unittest.TestCase):
             with self.subTest(reason), self.assertRaises(kind):
                 data._support(result(unresolved=((reason, 1),)))
 
+    def test_eight_unsupported_games_pass_and_the_ninth_stops(self):
+        plan = data.DataPlan()
+        bots = [b for b, _ in plan.teachers]
+
+        def collect(lost, bot_of):
+            games = [
+                {
+                    "game_id": f"g{i}",
+                    "split": "train",
+                    "content_sha256": "0" * 64,
+                    "ended_at": "2026-12-13T01:00:00Z",
+                    "teachers": [[0, bot_of(i)]],
+                }
+                for i in range(12)
+            ]
+
+            def replay(game, *args):
+                if int(game.game_id[1:]) < lost:
+                    raise data.Unsupported("x")
+                return [], [], {"g_rows": 0}
+
+            with patch.object(data, "reconstruct", replay):
+                return data.collect(
+                    {"games": games}, Path("."), None, plan, lambda: None
+                )[1]
+
+        def spread(i):
+            return bots[i % 4]
+
+        got = collect(8, spread)
+        self.assertEqual(sum(not r["supported"] for r in got), 8)
+        with self.assertRaisesRegex(Stop, "too many"):
+            collect(9, spread)
+        collect(5, lambda i: bots[0])
+        with self.assertRaisesRegex(Stop, "one teacher"):
+            collect(6, lambda i: bots[0])
+
     def test_cgroup_limits_are_read_from_inside(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
@@ -589,12 +626,48 @@ class FixtureRunTests(unittest.TestCase):
 
         edited("index.jsonl", ordinal)
 
-        def judgment(b):
-            doc = json.loads(b)
-            doc["select"]["judgment"]["volume"] = "other"
-            return s2._json(doc)
+        def result_with(change):
+            def edit(b):
+                doc = json.loads(b)
+                change(doc)
+                return s2._json(doc)
 
-        edited("result.json", judgment)
+            return edit
+
+        for change in (
+            lambda d: d["select"]["judgment"].update(volume="other"),
+            lambda d: d["config"]["fields"]["rule"].update(volume_margin=0.5),
+            lambda d: d["identity"].update(lisjong_revision="0" * 40),
+            lambda d: d["identity"].update(parent_manifest="0" * 64),
+            lambda d: d["fits"]["m2"].update(rows=1),
+            lambda d: d["fits"]["m2"].update(max_gradient=1e-3),
+            lambda d: d["fits"]["m2"]["weights"].reverse(),
+            lambda d: d["missingness"]["excluded"].update(games=1),
+            lambda d: d["games"][0].update(teachers=[[0, 1]]),
+        ):
+            edited("result.json", result_with(change))
+        edited(
+            "source-manifest.json",
+            lambda b: b.replace(b'"sha256": "', b'"sha256": "0', 1),
+        )
+        edited("index.jsonl", lambda b: b.replace(b'"bot": 245', b'"bot": 552', 1))
+        with self.assertRaises(ValueError):
+            s2.verify(self.done, WORKER, self.config, learning_revision="0" * 40)
+
+        # An old row with another teacher label, with every recorded digest updated.
+        shutil.rmtree(self.out, ignore_errors=True)
+        shutil.copytree(self.done, self.out)
+        path = self.out / "old.rows"
+        first, rest = path.read_bytes().split(b"\n", 1)
+        fields = first.split(b" ")
+        fields[1] = next(a for a in fields[5].split(b",") if a != fields[1])
+        path.write_bytes(b" ".join(fields) + b"\n" + rest)
+        result = self.saved()
+        result["files"]["old.rows"] = s2.cg._artifact(self.out, "old.rows")
+        result["fits"]["m4"]["rows_sha256"] = _file_digest(path)
+        (self.out / "result.json").write_bytes(s2._json(result))
+        with self.assertRaisesRegex(ValueError, "old G rows"):
+            s2.verify(self.out, WORKER, self.config)
 
     def test_a_second_run_reproduces_everything_but_the_clock(self):
         again = fx.rehearse(self.root, self.out, WORKER, self.config)

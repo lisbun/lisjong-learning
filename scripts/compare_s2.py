@@ -13,7 +13,8 @@ games needs its own approval.
 3. The 14 models answer the same SELECT rows once; `s2_stats` applies the fixed rules.
 
 Everything stays in the output directory, outside Git: rows, models, predictions and
-`result.json`. `verify` recomputes all but the fits. Any failure is final. Linux only.
+`result.json`. `verify` recomputes what follows from the saved rows and models; it does
+not read raw logs and does not refit. Any failure is final. Linux only.
 """
 
 import argparse
@@ -22,6 +23,7 @@ import json
 import re
 import shutil
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from importlib.metadata import version
@@ -486,8 +488,14 @@ def run(
     return result
 
 
-def verify(out: Path, worker, config: Config = CONFIG) -> dict:
-    """Recompute everything but the fits from the saved rows and models."""
+def verify(
+    out: Path, worker, config: Config = CONFIG, *, learning_revision: str | None = None
+) -> dict:
+    """Recompute what follows from the saved rows and models, against the fixed config.
+
+    Not covered, because only the run itself saw it: the raw logs behind the rows, the
+    recorded reasons of excluded games, the fits' convergence record and the resources.
+    """
     out = Path(out).resolve()
     result = json.loads((out / "result.json").read_bytes(), object_pairs_hook=_strict)
 
@@ -499,8 +507,20 @@ def verify(out: Path, worker, config: Config = CONFIG) -> dict:
         (result["schema"], result["status"]) == (SCHEMA, "completed"),
         "schema or status",
     )
-    need(result["config"]["sha256"] == config.digest(), "config")
-    need(_file_digest(worker[0]) == result["identity"]["worker"], "worker")
+    need(
+        result["config"]
+        == {"fields": json.loads(_json(asdict(config))), "sha256": config.digest()},
+        "config",
+    )
+    exp, identity = config.expected, result["identity"]
+    need(_file_digest(worker[0]) == identity["worker"], "worker")
+    need(identity["parent_manifest"] == config.data.parent_manifest, "parent manifest")
+    for name in set(identity) - {"worker", "parent_manifest"}:
+        need(identity[name] == json.loads(_json(getattr(exp, name))), name)
+    if config == CONFIG:
+        need(result["code"]["clean"] is True, "clean tree")
+    if learning_revision is not None:
+        need(result["code"]["commit"] == learning_revision, "Learning revision")
     names = {p.name for p in out.iterdir()} - {"result.json"}
     need(names == set(result["files"]), "file set")
     for name, recorded in result["files"].items():
@@ -511,6 +531,18 @@ def verify(out: Path, worker, config: Config = CONFIG) -> dict:
     ids = [g["game_id"] for g in manifest["games"]]
     train_ids, select_ids = data.split_ids(ids, plan)
     need(ids == train_ids + select_ids, "game order")
+    need(manifest["parent"]["sha256"] == plan.parent_manifest, "manifest parent")
+    need(
+        [g["split"] for g in manifest["games"]]
+        == [data.TRAIN] * len(train_ids) + [data.SELECT] * len(select_ids),
+        "manifest split",
+    )
+    seats = {(g["game_id"], s, b) for g in manifest["games"] for s, b in g["teachers"]}
+    need(
+        Counter(b for _, _, b in seats)
+        == dict.fromkeys(dict(plan.teachers), plan.seats_per_teacher),
+        "teacher seats",
+    )
     need(
         (data.id_digest(train_ids), data.id_digest(select_ids))
         == (plan.train_digest, plan.select_digest),
@@ -528,8 +560,18 @@ def verify(out: Path, worker, config: Config = CONFIG) -> dict:
         ]
     need({r.game_id for r in sets["train"]} <= set(train_ids), "TRAIN games")
     need({r.game_id for r in sets["select"]} <= set(select_ids), "SELECT games")
+    for name in ("train", "select"):
+        need({(r.game_id, r.seat, r.bot) for r in sets[name]} <= seats, "row seats")
+    old = sha256(b"".join(data.encoded(sets["old"], C2))).hexdigest()
+    need(old == exp.old_g_rows_sha256, "old G rows")
     records = result["games"]
-    need([r["game_id"] for r in records] == ids, "game records")
+    keys = ("game_id", "split", "teachers", "ended_at")
+    need(
+        [[r[k] for k in keys] for r in records]
+        == [[g[k] for k in keys] for g in manifest["games"]],
+        "game records",
+    )
+    need(data.missingness(records, plan) == result["missingness"], "missingness")
     for r in records:
         got = sum(g.game_id == r["game_id"] for g in sets[r["split"]])
         need(got == r["g_rows"], "G rows of a game")
@@ -548,8 +590,14 @@ def verify(out: Path, worker, config: Config = CONFIG) -> dict:
     planned = jobs(subsets)
     need({n for n, _, _ in planned} == set(result["fits"]), "fits")
     for name, source_set, games in planned:
-        encoded = data.encoded(data.fit_rows(sets[source_set], games), VERSIONS[name])
+        chosen = data.fit_rows(sets[source_set], games)
+        encoded = data.encoded(chosen, VERSIONS[name])
         fit = result["fits"][name]
+        for key, value in data.composition(chosen, plan).items():
+            need(fit[key] == value, f"fit {key}")
+        need(0 <= fit["max_gradient"] <= 1e-9, "fit convergence")
+        model = (out / f"model.{name}.txt").read_bytes()
+        need(fit["weights"] == [float(v) for v in model.split()[1:]], "fit weights")
         need(sha256(b"".join(encoded)).hexdigest() == fit["rows_sha256"], "fit rows")
         need(
             _file_digest(out / f"model.{name}.txt") == fit["model_sha256"], "fit model"
@@ -593,9 +641,13 @@ def main(argv=None) -> int:
     v = commands.add_parser("verify")
     v.add_argument("out", type=Path)
     v.add_argument("--worker", required=True)
+    v.add_argument("--learning-revision", required=True)
     args = parser.parse_args(argv)
     if args.command == "verify":
-        print(json.dumps(verify(args.out, (args.worker,)), sort_keys=True))
+        checked = verify(
+            args.out, (args.worker,), learning_revision=args.learning_revision
+        )
+        print(json.dumps(checked, sort_keys=True))
         return 0
     result = run(
         args.source,

@@ -69,9 +69,15 @@ SELECTの共通の行を14モデルで1回だけ採点する。行平均CEを使
 
 ## 実行
 
-[compare_s2.py](../scripts/compare_s2.py) が1回の実行、`verify` が再計算（fit以外すべて）を行う。[run_s2.sh](../scripts/run_s2.sh) はsystemdの一時サービスとして起動し、全プロセスを2 GiB・swapなし・1,800秒・networkなしに制限する。実行側も cgroup の上限を読み、違えば始めない。失敗しても再試行しない。
+[compare_s2.py](../scripts/compare_s2.py) が1回の実行を行う。`verify` は、保存した行とモデルから導けるもの（識別子、分割、部分集合、支持、各fitの入力、予測、統計、判定）を再計算し、実行票の固定値と照合する。**生の牌譜の復元、除外理由、fitの収束記録、資源の記録は再計算しない。**[run_s2.sh](../scripts/run_s2.sh) はsystemdの一時サービスとして起動し、全プロセスを2 GiB・swapなし・1,800秒・networkなしに制限する。実行側も cgroup の上限を読み、違えば始めない。失敗しても再試行しない。
 
 出力はGitの外に置く：変換manifest、行、14モデル、予測、`result.json`。**牌譜、教師行、行動列、重みは公開しない。**
+
+### 既存solverの丸め停止
+
+fitは #19 のNewton法を変えずに使う。収束の直前に目的関数の減少がf64の丸めより小さくなると、直線探索が通らず `line search failed` または `Newton did not converge` で止まることがある。誤ったモデルは出ないが、**実行全体が止まる**。合成データでの頻度は、約1,325行で400回中36回、約4,000行で100回中1回、約8,300行で80回中0回。実データでの頻度は未測定。
+
+小さい合成fixtureは、13fitがすべて収束する乱数を選んでいる（[s2_fixture.py](../scripts/s2_fixture.py) の `SEED`）。
 
 ## 試験
 

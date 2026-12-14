@@ -33,7 +33,8 @@ case "${1:-}" in
   verify)
     OUT=""
     READ_ONLY+=(-p ReadOnlyPaths="${2:?output directory}")
-    ARGS=(verify "$2" --worker "$WORKER")
+    ARGS=(verify "$2" --worker "$WORKER"
+      --learning-revision "$S2_LEARNING_REVISION")
     ;;
   *) exit 64 ;;
 esac
