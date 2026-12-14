@@ -58,6 +58,56 @@ python -B -m unittest -v adapters.test_one_player
 
 Xの各規則と同点処理、Eの全候補との照合、G境界（打牌順9/10）と段階、C0/C2の要求bytesと #19 の採点経路との一致、G外でworkerへ要求しないこと、モデル同一性の拒否、workerの異常・方策エラー時の停止と回収、`GateSummary` の件数・再介入・拒否、決定性、公開名と版を確認する。合成モデルは試験用の使い捨てで、#19 のモデルは読まない。
 
+## v2：S3の4腕（Issue #29）
+
+[Issue #29](https://github.com/lisbun/lisjong-learning/issues/29) の計画v1・v1.1に従う別の公開interface。腕の表だけが違い、G-v1、X、段階、`D3` 要求、同点処理、workerの扱い、失敗時の停止は上と同じ実装を使う。v1の腕、公開名、版は変えない。
+
+| arm | G内の選択 |
+| --- | --- |
+| M2 | S2（[#25](https://github.com/lisbun/lisjong-learning/issues/25)）の全TRAIN意味特徴モデル |
+| M0 | #19 の全TRAIN意味特徴モデル。**上の表と Arena #637 の「C2」と同じ** |
+| E | 上と同じ参照方策 |
+| HS | lisjong `PlacementAwareSpeedCallPolicy()`（設定なし）。四人比較の[固定親](monzen-gate.md)のG内の打牌。同点処理は固定親のまま |
+
+- 接点は [host_one_player_v2.py](../adapters/host_one_player_v2.py)（`lisjong-learning-one-player-host-v2`）、腕は [one_player_arms_v2.py](../adapters/one_player_arms_v2.py)。集計は同じ件数を `lisjong-learning-one-player-gate-summary-v2` として返す。
+- M2とM0は同じ見出しのモデルなので、取り違えは見出しでは分からない。実行側がSHA-256で束縛する。
+- HSはG内の打牌だけ。立直、待ち選択、鳴き、守備は呼ばれないので、Heuristic Stable全体の比較ではない。版は導入済みのlisjongで、実行側が束縛する。
+- 指標、判定、標本数、seed、費用、停止条件は Issue #29 を正本とし、局と集計はArenaが持つ。
+
+```sh
+python -B -m unittest -v adapters.test_one_player_v2
+```
+
+同じモデルでのv1のC2腕との一致（要求bytes、スコア、選択）、HSと固定親単体の同じ判断での一致、G外の全腕とXの一致、決定性、腕と集計の取り違え・別形式のモデル・worker異常での停止を確認する。`LISJONG_LEARNING_OLD_WORKER` に #19 のworkerを指定すると、新旧workerの応答も比べる。#19・S2のモデルは読まない。
+
+### 外側の監督（`scripts/s3_launch.py`）
+
+[s3_launch.py](../scripts/s3_launch.py) は、Arenaの `lisjong_arena.learning_one_player_v2` の `run` と `verify` をsystemdの一時サービスとして1回ずつ起動し、外側から時間とメモリを監督する。時計の監視と停止は S2 の [s2_launch.py](../scripts/s2_launch.py) の関数を変更せずに使う。対局、判定、入力の照合はArenaが行う。
+
+| 期限（起動前の1つの時刻からの絶対値、`CLOCK_MONOTONIC_RAW`） | 本実行 | 合成リハーサル |
+| --- | ---: | ---: |
+| 起動前の照合の終了 | 300秒 | 300秒 |
+| 対局の終了 | 12,600秒 | 3,000秒（短縮だけできる） |
+| 検証の終了 | 14,100秒 | 3,300秒 |
+| 終了後の照合、コピー、公開の終了 | 14,340秒 | 3,540秒 |
+| 停止の猶予と記録を含む全体 | 14,400秒 | 3,600秒 |
+
+- 全process合計のメモリは2 GiB、swapは0、出力は合計256 MiBまで。期限超過、メモリ超過、時計の飛び、監視の途絶で、サービスの全processを止める。
+- 起動役自身の作業（照合、hash計算、コピー、公開）も、別processにして同じ監視のもとで動かす。期限が来ればprocess groupごと止める。
+- `check` は対局せずに、版・worker・wheel・空き容量・電源と、Arenaが実入力から作るplanのdigestを確かめる。`run` は承認済みのplan digestと一致したときだけ始まり、証跡のディレクトリがあれば二度は始まらない。同じ承認値をArenaの `run` にも渡し、Arenaは実際に対局するplanを作った後、対局の前に照合する。
+- Arenaの `verify` は、検証した全fileのSHA-256を返す。対局後、検証後、コピーの前後のfileが、すべてその値と一致することを確かめる。
+
+**コピーを結果として使う条件**：`--collect` のディレクトリがあり、**かつ** 証跡の `launch.json` が `PASS` であること。片方だけでは使わない。
+
+- コピーは `<名前>.partial` に作り、照合が終わってから1回の名前変更で公開する。`PASS` は公開と時刻の確認の後、最後に書く。
+- 公開の後に停止した場合は `<名前>.STOP` へ移す。対局の元の出力と証跡は、どの場合も消さない。
+
+```sh
+python -B -m unittest -v scripts.test_s3_launch scripts.test_s2_launch
+```
+
+`test_s3_launch` は、Arenaの代わりの小さなmoduleを実際のコマンドで起動し、期限超過時の全processの停止、止まったコピーの強制終了、コピーの失敗と破損、検証後のfileの変更、公開後の期限超過、メモリ超過、出力の拒否、検証の不一致、planの不一致、二重起動の拒否を確かめる（systemdのユーザーマネージャーが必要）。
+
 ## 未確認
 
 - engineの一人麻雀で実際に現れる合法手の組（暗槓・九種九牌の出現、宣言牌の候補）と、lisjongの待ち判定とengineの和了判定の一致は、Arena #637 が試験する。
