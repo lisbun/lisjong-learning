@@ -27,11 +27,18 @@ from adapters.discard_policy import C0, C2, V1, V2, Route, _route
 from adapters.games import prepare_games
 from adapters.test_discard import MODEL, context
 from adapters.worker import (
+    MAX_POLISH,
+    MAX_RISE,
+    MIN_CREEP,
+    POLISH,
+    RESOLUTION,
+    TOLERANCE,
     ScoreProcess,
     WorkerError,
     WorkerPolicy,
     fit_model,
     parse_fit_record,
+    parse_polish_record,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -393,6 +400,79 @@ class RealWorkerTests(unittest.TestCase):
         ):
             with self.assertRaises(WorkerError, msg=bad):
                 parse_fit_record(bad)
+
+    def test_polish_record_is_exact_and_its_conditions_are_recomputed(self):
+        plain = (
+            b"FIT2 solver=newton-polish-v1 stalled=none iterations=4 backtracks=0 "
+            b"updates=0 predicted=- gradients=- objectives=- "
+            b"objective=0.5 max_gradient=1e-12\n"
+        )
+        record = parse_polish_record(plain)
+        self.assertEqual((record["stalled"], record["updates"]), ("none", 0))
+        self.assertEqual((record["iterations"], record["gradients"]), (4, []))
+        good = (
+            b"FIT2 solver=newton-polish-v1 stalled=line-search iterations=9 backtracks=3 "
+            b"updates=2 predicted=3e-15,1e-17 gradients=4e-9,2e-9,1e-12 "
+            b"objectives=0.5,0.5,0.5 objective=0.5 max_gradient=1e-12\n"
+        )
+        self.assertEqual(parse_polish_record(good)["gradients"], [4e-9, 2e-9, 1e-12])
+        for old, new in (
+            (b"FIT2", b"FIT1"),
+            (b"polish-v1", b"polish-v2"),
+            (b"stalled=line-search", b"stalled=none"),
+            (b"stalled=line-search", b"stalled=other"),
+            (b"iterations=9", b"iterations=09"),
+            (b"iterations=9", b"iterations=-9"),
+            (b"updates=2", b"updates=1"),
+            (b"updates=2", b"updates=6"),
+            (b"predicted=3e-15", b"predicted=2e-14"),  # visible in the objective
+            (b"predicted=3e-15", b"predicted=0"),
+            (b"predicted=3e-15", b"predicted=-3e-15"),
+            (b"predicted=3e-15", b"predicted=nan"),
+            (b"gradients=4e-9", b"gradients=2e-9"),  # did not shrink
+            (b"gradients=4e-9", b"gradients=inf"),
+            (b"2e-9,1e-12", b"1e-10,1e-12"),  # converged one update earlier
+            (b"objectives=0.5,0.5", b"objectives=0.5,0.6"),
+            (b"objectives=0.5,0.5,0.5", b"objectives=0.5,0.5"),
+            (b"max_gradient=1e-12", b"max_gradient=2e-12"),
+            (b" objective=0.5", b" objective=0.25"),
+            (b"backtracks=3 ", b""),
+            (b"\n", b""),
+            (b"\n", b"\n\n"),
+        ):
+            with self.subTest(new), self.assertRaises(WorkerError):
+                self.assertIn(old, good)
+                parse_polish_record(good.replace(old, new, 1))
+        with self.assertRaises(WorkerError):  # converged means within the tolerance
+            parse_polish_record(plain.replace(b"1e-12", b"2e-9"))
+
+    def test_host_and_worker_share_the_constants_of_the_mode(self):
+        source = (ROOT / "src/batch.rs").read_text(encoding="utf-8")
+        for name, value in (
+            ("RESOLUTION: f64", RESOLUTION),
+            ("MAX_RISE: f64", MAX_RISE),
+            ("TOLERANCE: f64", TOLERANCE),
+            ("MAX_POLISH: usize", MAX_POLISH),
+            ("MIN_CREEP: usize", MIN_CREEP),
+        ):
+            found = re.search(rf"const {name} = ([^;]+);", source)[1]
+            self.assertEqual(float(found), value, name)
+        self.assertIn(f'const POLISH: &str = "{POLISH}";', source)
+
+    def test_the_polish_mode_is_for_batch_fits_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for version, solver in ((V1, POLISH), (V2, POLISH), (C2, "other")):
+                rows = [version.label + b"x\n"]
+                with self.assertRaises(ValueError):
+                    fit_model(
+                        WORKER,
+                        rows,
+                        Path(tmp, "m"),
+                        timeout=5,
+                        version=version,
+                        solver=solver,
+                    )
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def test_v2_fit_is_separate_and_v1_rows_reproduce_v1_weights(self):
         part = partition()

@@ -10,16 +10,19 @@ games needs its own approval.
    1,325 old rows are rebuilt and must be #19's, byte for byte. Dependence of the new
    column on TRAIN and on the old rows.
 2. Exactly 13 fits: M1 x 5, M1h x 5, M2 (C2) and M3, M4 (C3). No SELECT row is used.
+   All 13 use the one solver mode of `Solver`, fixed in the config.
 3. The 14 models answer the same SELECT rows once; `s2_stats` applies the fixed rules.
 
 Everything stays in the output directory, outside Git: rows, models, predictions and
 `result.json`. `verify` recomputes what follows from the saved rows and models; it does
-not read raw logs and does not refit. Any failure is final. Linux only.
+not read raw logs and does not refit. Any failure is final. Linux only. The real run is
+started by `scripts.s2_launch`, which holds the limits from outside.
 """
 
 import argparse
 import importlib
 import json
+import platform
 import re
 import shutil
 import sys
@@ -51,7 +54,17 @@ from adapters.run import (
 )
 from adapters.semantic_features import split_row_v3
 from adapters.tanyao_features import COLUMNS_C3, TANYAO_VERSION
-from adapters.worker import fit_model
+from adapters.worker import (
+    MAX_POLISH,
+    MAX_RISE,
+    MIN_CREEP,
+    POLISH,
+    RESOLUTION,
+    TOLERANCE,
+    check_fit,
+    fit_model,
+    polish_record_holds,
+)
 from scripts import compare_genbutsu as cg
 from scripts import compare_semantic as cs
 from scripts import diagnose_monzen as dm
@@ -59,7 +72,7 @@ from scripts import s2_data as data
 from scripts import s2_stats as stats
 from scripts.diagnose_ukeire import _git
 
-SCHEMA = "lisjong-learning-s2-teacher-volume-v1"
+SCHEMA = "lisjong-learning-s2-teacher-volume-v2"
 PREDICTIONS = "predictions.jsonl"
 MANIFEST = "source-manifest.json"
 ROW_FILES = {"train": "train.rows", "select": "select.rows", "old": "old.rows"}
@@ -72,6 +85,7 @@ class Expected:
     """Identities fixed before the run."""
 
     arena_revision: str = "a97f894b26c5cca4490e160582c38db501ddc659"
+    python: str = "3.14.7"
     riichienv: str = "0.4.12"
     # lisjong #400: the public restricted distance. Same revision for source and native.
     lisjong_revision: str = "35d51986f051a2c8481d9bba4ecf94fd9672ac0c"
@@ -104,7 +118,8 @@ class Expected:
 class Limits:
     """`_Meter`, `responses` and `feature_vectors` read their fields by these names."""
 
-    max_run_seconds: float = 1700  # the service stops everything at 1,800
+    # `scripts.s2_launch` stops the run at 1,500 real seconds; this clock may lag behind.
+    max_run_seconds: float = 1450
     max_host_rss_bytes: int = 2 << 30
     score_timeout_seconds: float = 5
     features_timeout_seconds: float = 120
@@ -121,10 +136,23 @@ class Limits:
 
 
 @dataclass(frozen=True)
+class Solver:
+    """The one mode of all 13 fits. The worker has the same values; see src/batch.rs."""
+
+    mode: str = POLISH
+    tolerance: float = TOLERANCE
+    resolution: float = RESOLUTION
+    max_objective_rise: float = MAX_RISE
+    max_polish_updates: int = MAX_POLISH
+    min_stalled_steps: int = MIN_CREEP
+
+
+@dataclass(frozen=True)
 class Config:
     expected: Expected = field(default_factory=Expected)
     data: data.DataPlan = field(default_factory=data.DataPlan)
     limits: Limits = field(default_factory=Limits)
+    solver: Solver = field(default_factory=Solver)
     rule: stats.Rule = field(default_factory=stats.Rule)
 
     def digest(self) -> str:
@@ -145,7 +173,7 @@ UNVERIFIED = (
 VERSIONS = {m: C3 if m in ("m3", "m4") else C2 for m in stats.MODELS}
 
 
-def check_cgroup(limits: Limits, root: Path = Path("/sys/fs/cgroup")) -> dict:
+def own_cgroup(limits: Limits, root: Path = Path("/sys/fs/cgroup")) -> dict:
     """This process must run in a cgroup with exactly the fixed limits."""
     try:
         line = Path("/proc/self/cgroup").read_text().strip()
@@ -181,6 +209,7 @@ def check_environment(exp: Expected, materialization) -> dict:
         raise Stop("Arena checkout is not the clean pinned revision")
     extension = importlib.import_module("_lisjong_native._lisjong_native").__file__
     found = {
+        "python": platform.python_version(),
         "riichienv": version("riichienv"),
         "lisjong_revision": _lisjong_native.SOURCE_REVISION,
         "native_extension": _file_digest(extension),
@@ -280,12 +309,59 @@ def _valid_select(records) -> list[str]:
     ]
 
 
+def polished(fits: dict) -> list[str]:
+    return [name for name, fit in fits.items() if fit["stalled"] != "none"]
+
+
 def _json(value) -> bytes:
     return json.dumps(value, indent=2, sort_keys=True).encode()
 
 
 def _lines(values) -> bytes:
     return b"".join(json.dumps(v, sort_keys=True).encode() + b"\n" for v in values)
+
+
+def identities(
+    source: Path,
+    initial: Path,
+    m0: Path,
+    worker,
+    old_worker,
+    *,
+    worker_sha256: str,
+    learning_revision: str,
+    config: Config,
+    materialization,
+) -> dict:
+    """Every identity that must hold before a run. Writes nothing and opens no raw log."""
+    fixed, exp = config == CONFIG, config.expected
+    parent = (source / "manifest.json").read_bytes()
+    real = sha256(parent).hexdigest() == data.DataPlan().parent_manifest
+    if real != fixed:
+        raise Stop("the real games need the fixed config, and nothing else uses it")
+    if not _SHA256.fullmatch(worker_sha256):
+        raise Stop("the new worker's SHA-256 must be fixed in advance")
+    code = _provenance(worker, require_clean=fixed)
+    if fixed and code["commit"] != learning_revision:
+        raise Stop("Learning is not the fixed revision")
+    manifest = data.convert_manifest(parent, config.data)
+    inputs = {
+        "parent_manifest": (source / "manifest.json", config.data.parent_manifest),
+        "old_manifest": (initial / "run/manifest.json", exp.old_manifest),
+        "old_train_rows": (initial / "run/train.rows", exp.old_train_rows),
+        "m0_model": (m0, exp.m0_model),
+        "old_worker": (Path(old_worker[0]), exp.old_worker),
+        "worker": (Path(worker[0]), worker_sha256),
+    }
+    for name, (path, digest) in inputs.items():
+        if _file_digest(path) != digest:
+            raise Stop(f"{name} differs from its fixed identity")
+    return {
+        "code": code,
+        "manifest": manifest,
+        "inputs": inputs,
+        "environment": check_environment(exp, materialization),
+    }
 
 
 def run(
@@ -300,13 +376,17 @@ def run(
     learning_revision: str,
     config: Config = CONFIG,
     materialize_game=None,
+    check_cgroup: bool = False,
 ) -> dict:
-    """Run once into a new directory. Every stop is final; nothing is retried."""
+    """Run once into a new directory. Every stop is final; nothing is retried.
+
+    `check_cgroup` asks for the memory cgroup of the real run with a synthetic config.
+    """
     from lisjong_arena.riichilab_source_pilot import materialization
 
     materialize = materialize_game or materialization.materialize_game
     fixed = config == CONFIG
-    limits, rule, exp = config.limits, config.rule, config.expected
+    limits, rule = config.limits, config.rule
     source, initial, m0, out = (Path(p).resolve() for p in (source, initial, m0, out))
     _check_output(out)
     if shutil.disk_usage(out.parent).free < limits.min_free_disk_bytes:
@@ -315,29 +395,21 @@ def run(
     check = meter.check
 
     with meter.stage("preflight"):
-        parent = (source / "manifest.json").read_bytes()
-        real = sha256(parent).hexdigest() == data.DataPlan().parent_manifest
-        if real != fixed:
-            raise Stop("the real games need the fixed config, and nothing else uses it")
-        cgroup = check_cgroup(limits) if fixed else None
-        if not _SHA256.fullmatch(worker_sha256):
-            raise Stop("the new worker's SHA-256 must be fixed in advance")
-        code = _provenance(worker, require_clean=fixed)
-        if fixed and code["commit"] != learning_revision:
-            raise Stop("Learning is not the fixed revision")
-        manifest = data.convert_manifest(parent, config.data)
-        inputs = {
-            "parent_manifest": (source / "manifest.json", config.data.parent_manifest),
-            "old_manifest": (initial / "run/manifest.json", exp.old_manifest),
-            "old_train_rows": (initial / "run/train.rows", exp.old_train_rows),
-            "m0_model": (m0, exp.m0_model),
-            "old_worker": (Path(old_worker[0]), exp.old_worker),
-            "worker": (Path(worker[0]), worker_sha256),
-        }
-        for name, (path, digest) in inputs.items():
-            if _file_digest(path) != digest:
-                raise Stop(f"{name} differs from its fixed identity")
-        environment = check_environment(exp, materialization)
+        cgroup = own_cgroup(limits) if fixed or check_cgroup else None
+        found = identities(
+            source,
+            initial,
+            m0,
+            worker,
+            old_worker,
+            worker_sha256=worker_sha256,
+            learning_revision=learning_revision,
+            config=config,
+            materialization=materialization,
+        )
+        code, manifest, inputs, environment = (
+            found[k] for k in ("code", "manifest", "inputs", "environment")
+        )
     raw_dir = source / "raw/games"
     out.mkdir()
     result = {
@@ -399,10 +471,12 @@ def run(
 
         # ---- exactly 13 fits, none of them on a SELECT row ----
         models, fits = {"m0": model_m0}, {}
+        result["fits"] = fits  # a stop keeps the records of the fits before it
         _create(out / "model.m0.txt", model_m0)
         with meter.stage("fit"):
             for name, source_set, games in jobs(subsets):
                 check()
+                result["fit_in_progress"] = name
                 chosen = data.fit_rows(sets[source_set], games)
                 encoded = data.encoded(chosen, VERSIONS[name])
                 record, usage = {}, {}
@@ -416,6 +490,7 @@ def run(
                     usage=usage,
                     version=VERSIONS[name],
                     stats=record,
+                    solver=config.solver.mode,
                 )
                 fits[name] = {
                     **data.composition(chosen, config.data),
@@ -427,7 +502,8 @@ def run(
                 }
         if tuple(models) != stats.MODELS or len(fits) != 13:
             raise Stop("not exactly the planned fits")
-        result["fits"] = fits
+        del result["fit_in_progress"]
+        result["polished_fits"] = polished(fits)
 
         # ---- one reading of SELECT ----
         with meter.stage("score"):
@@ -461,7 +537,8 @@ def run(
                 if _file_digest(path) != g["content_sha256"]:
                     raise Stop("a raw log changed during the run")
             result["inputs_unchanged"] = True
-        if cg._run_bytes(out) > limits.max_run_bytes:
+        # The limit holds for the whole directory, so leave room for `result.json`.
+        if cg._run_bytes(out) + limits.max_output_bytes > limits.max_run_bytes:
             raise Stop("output directory exceeds the disk limit")
         result["status"] = "completed"
     except Exception as error:  # any failure is final
@@ -493,8 +570,10 @@ def verify(
 ) -> dict:
     """Recompute what follows from the saved rows and models, against the fixed config.
 
-    Not covered, because only the run itself saw it: the raw logs behind the rows, the
-    recorded reasons of excluded games, the fits' convergence record and the resources.
+    Every saved fit is evaluated once more on its rows: objective and largest gradient
+    must be the recorded ones. Not covered, because only the run itself saw it: the raw
+    logs behind the rows, the recorded reasons of excluded games, the path of each descent
+    and the resources.
     """
     out = Path(out).resolve()
     result = json.loads((out / "result.json").read_bytes(), object_pairs_hook=_strict)
@@ -519,6 +598,11 @@ def verify(
         need(identity[name] == json.loads(_json(getattr(exp, name))), name)
     if config == CONFIG:
         need(result["code"]["clean"] is True, "clean tree")
+        peak = result["resources"]["cgroup_peak"]
+        need(
+            type(peak) is int and 0 < peak <= config.limits.cgroup_memory_bytes, "peak"
+        )
+    need(cg._run_bytes(out) <= config.limits.max_run_bytes, "output size")
     if learning_revision is not None:
         need(result["code"]["commit"] == learning_revision, "Learning revision")
     names = {p.name for p in out.iterdir()} - {"result.json"}
@@ -595,13 +679,22 @@ def verify(
         fit = result["fits"][name]
         for key, value in data.composition(chosen, plan).items():
             need(fit[key] == value, f"fit {key}")
-        need(0 <= fit["max_gradient"] <= 1e-9, "fit convergence")
+        need(0 <= fit["max_gradient"] <= config.solver.tolerance, "fit convergence")
+        need(polish_record_holds(fit), "fit solver record")
         model = (out / f"model.{name}.txt").read_bytes()
         need(fit["weights"] == [float(v) for v in model.split()[1:]], "fit weights")
         need(sha256(b"".join(encoded)).hexdigest() == fit["rows_sha256"], "fit rows")
         need(
             _file_digest(out / f"model.{name}.txt") == fit["model_sha256"], "fit model"
         )
+        again = check_fit(
+            worker,
+            out / f"model.{name}.txt",
+            encoded,
+            timeout=limits.fit_timeout_seconds,
+        )
+        need(again == {k: fit[k] for k in again}, "fit stationarity")
+    need(result["polished_fits"] == polished(result["fits"]), "polished fits")
     need(_file_digest(out / "model.m0.txt") == config.expected.m0_model, "M0")
     preds = {}
     for name in stats.MODELS:
@@ -634,20 +727,42 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("run")
-    for name in ("source", "initial", "m0", "out"):
-        p.add_argument(name, type=Path)
-    for name in ("worker", "worker-sha256", "old-worker", "learning-revision"):
-        p.add_argument(f"--{name}", required=True)
+    c = commands.add_parser("check", help="the identities of a run; starts nothing")
+    for command in (p, c):
+        for name in ("source", "initial", "m0"):
+            command.add_argument(name, type=Path)
+        for name in ("worker-sha256", "old-worker"):
+            command.add_argument(f"--{name}", required=True)
+    p.add_argument("out", type=Path)
     v = commands.add_parser("verify")
     v.add_argument("out", type=Path)
-    v.add_argument("--worker", required=True)
-    v.add_argument("--learning-revision", required=True)
+    for command in (p, c, v):
+        for name in ("worker", "learning-revision", "config-sha256"):
+            command.add_argument(f"--{name}", required=True)
     args = parser.parse_args(argv)
+    if args.config_sha256 != CONFIG.digest():
+        raise Stop("the config is not the one fixed for the run")
     if args.command == "verify":
         checked = verify(
             args.out, (args.worker,), learning_revision=args.learning_revision
         )
         print(json.dumps(checked, sort_keys=True))
+        return 0
+    if args.command == "check":
+        from lisjong_arena.riichilab_source_pilot import materialization
+
+        found = identities(
+            args.source,
+            args.initial,
+            args.m0,
+            (args.worker,),
+            (args.old_worker,),
+            worker_sha256=args.worker_sha256,
+            learning_revision=args.learning_revision,
+            config=CONFIG,
+            materialization=materialization,
+        )
+        print(json.dumps({"checked": True, "games": len(found["manifest"]["games"])}))
         return 0
     result = run(
         args.source,

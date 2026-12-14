@@ -23,9 +23,10 @@ from lisjong_arena.riichilab_source_pilot import materialization
 
 from adapters.discard_policy import C2, C3
 from adapters.run import Stop, _file_digest
+from adapters.semantic_features import split_row_v3
 from adapters.tanyao_features import COLUMNS_C3, project_c2
 from adapters.test_process import WORKER, assert_no_children
-from adapters.worker import WorkerError
+from adapters.worker import POLISH, WorkerError, fit_model
 from scripts import compare_s2 as s2
 from scripts import s2_data as data
 from scripts import s2_fixture as fx
@@ -410,7 +411,7 @@ class PlanTests(unittest.TestCase):
             path = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
             group = Path(tmp, path)
             with self.assertRaises(Stop):  # cannot be read
-                s2.check_cgroup(s2.Limits(), Path(tmp))
+                s2.own_cgroup(s2.Limits(), Path(tmp))
             group.mkdir(parents=True, exist_ok=True)
             for memory, swap, ok in (
                 (str(2 << 30), "0", True),
@@ -421,10 +422,15 @@ class PlanTests(unittest.TestCase):
                 (group / "memory.max").write_text(memory + "\n")
                 (group / "memory.swap.max").write_text(swap + "\n")
                 if ok:
-                    s2.check_cgroup(s2.Limits(), Path(tmp))
+                    s2.own_cgroup(s2.Limits(), Path(tmp))
                 else:
                     with self.assertRaises(Stop):
-                        s2.check_cgroup(s2.Limits(), Path(tmp))
+                        s2.own_cgroup(s2.Limits(), Path(tmp))
+
+
+def d1(request: bytes) -> bytes:
+    """The local-shape request of a C2 request."""
+    return b"D1 " + b" ".join(request.split()[1:4]) + b"\n"
 
 
 # -- the whole run on synthetic games ---------------------------------------------------
@@ -444,11 +450,12 @@ class FixtureRunTests(unittest.TestCase):
             cls.opened.append((kw["game_id"], tuple(map(int, kw["target_seats"]))))
             return materialization.materialize_game(events, **kw)
 
-        cls.fits = []
+        cls.fits, cls.solvers = [], []
         real = s2.fit_model
 
         def fit(worker, rows, path, **kw):
             cls.fits.append((path.name, kw["version"], list(rows)))
+            cls.solvers.append(kw["solver"])
             return real(worker, rows, path, **kw)
 
         with patch.object(s2, "fit_model", fit):
@@ -537,6 +544,12 @@ class FixtureRunTests(unittest.TestCase):
         )
         for f in r["fits"].values():
             self.assertLessEqual(f["max_gradient"], 1e-9)
+        # One solver mode for all of them, named in the config and in every record.
+        self.assertEqual(self.solvers, [POLISH] * 13)
+        self.assertEqual({f["solver"] for f in r["fits"].values()}, {POLISH})
+        self.assertEqual(r["config"]["fields"]["solver"]["mode"], POLISH)
+        self.assertEqual(r["polished_fits"], [])
+        self.assertNotIn("fit_in_progress", r)
         self.assertEqual(r["old_validation"], {"opened": False})
         self.assertTrue(r["m0_reproduction"]["identical"])
 
@@ -581,6 +594,73 @@ class FixtureRunTests(unittest.TestCase):
             fit = next(f[2] for f in self.fits if f[0] == f"model.m1.k{k}.txt")
             at = [order.index(x) for x in dict.fromkeys(fit)]
             self.assertEqual(at, sorted(at))
+
+    def test_unstalled_fits_are_those_of_the_old_mode_byte_for_byte(self):
+        for name, version, encoded in self.fits:
+            record = {}
+            path = self.tmp / f"old-mode-{name}"
+            model = fit_model(
+                WORKER, encoded, path, timeout=60, version=version, stats=record
+            )
+            self.assertEqual(model, (self.done / name).read_bytes())
+            new = self.result["fits"][name[6:-4]]
+            self.assertEqual(record, {k: new[k] for k in record})
+
+    def test_a_stalled_fit_is_finished_recorded_and_verified(self):
+        # This M1 size stalls on rounding in one of the five orders.
+        config = replace(self.config, data=replace(self.config.data, m1_rows=124))
+        fits = {}
+        real = s2.fit_model
+
+        def keep(worker, rows, path, **kw):
+            fits[path.name[6:-4]] = list(rows), kw["version"]
+            return real(worker, rows, path, **kw)
+
+        with patch.object(s2, "fit_model", keep):
+            r = fx.rehearse(self.root, self.out, WORKER, config)
+        self.assertEqual(r["polished_fits"], ["m1.k3"])
+        fit = r["fits"]["m1.k3"]
+        self.assertEqual((fit["stalled"], fit["updates"]), ("line-search", 1))
+        rows, version = fits["m1.k3"]
+        with self.assertRaisesRegex(WorkerError, "line search failed"):
+            fit_model(WORKER, rows, self.tmp / "x", timeout=60, version=version)
+        self.assertFalse((self.tmp / "x").exists())
+        self.assertLessEqual(self.gradient(rows, fit["weights"]), 1.001e-9)
+        self.assertEqual(s2.verify(self.out, WORKER, config)["verified"], True)
+
+        # Other weights with every digest and record kept consistent: only evaluating
+        # them again shows that they are not stationary.
+        path = self.out / "model.m1.k3.txt"
+        header, first, rest = path.read_bytes().split(b" ", 2)
+        moved = repr(float(first) + 1e-6).encode()
+        path.write_bytes(b" ".join((header, moved, rest)))
+        result = self.saved()
+        result["files"][path.name] = s2.cg._artifact(self.out, path.name)
+        result["fits"]["m1.k3"]["model_sha256"] = _file_digest(path)
+        result["fits"]["m1.k3"]["weights"][0] = float(moved)
+        (self.out / "result.json").write_bytes(s2._json(result))
+        with self.assertRaisesRegex(ValueError, "fit stationarity"):
+            s2.verify(self.out, WORKER, config)
+
+    def gradient(self, rows, w):
+        """The largest |gradient| of C2 weights, computed here and not by the worker."""
+        parsed = [split_row_v3(r) for r in rows]
+        local = s2.dm.feature_vectors(
+            WORKER, [d1(request) for _, request, _, _ in parsed], self.config.limits
+        )
+        terms = [[] for _ in w]
+        for (label, _, legal, columns), shape in zip(parsed, local, strict=True):
+            x = {a: [*shape[a], *c] for a, c in zip(legal, columns, strict=True)}
+            score = {a: math.fsum(map(float.__mul__, w, v)) for a, v in x.items()}
+            top = max(score.values())
+            p = {a: math.exp(s - top) for a, s in score.items()}
+            z = math.fsum(p.values())
+            for i, t in enumerate(terms):
+                t.append(math.fsum(p[a] / z * x[a][i] for a in x) - x[label][i])
+        return max(
+            abs(math.fsum(t) / len(rows) + 0.01 * v)
+            for t, v in zip(terms, w, strict=True)
+        )
 
     def test_old_rows_are_those_of_the_c2_path(self):
         # The fixture built them with `training_row_v3`; here they come from `T4` rows.
@@ -642,6 +722,12 @@ class FixtureRunTests(unittest.TestCase):
             lambda d: d["fits"]["m2"].update(rows=1),
             lambda d: d["fits"]["m2"].update(max_gradient=1e-3),
             lambda d: d["fits"]["m2"]["weights"].reverse(),
+            lambda d: d["fits"]["m2"].update(max_gradient=0.0),
+            lambda d: d["fits"]["m2"].update(objective=0.5),
+            lambda d: d["fits"]["m2"].update(stalled="line-search"),
+            lambda d: d["fits"]["m2"].update(solver="newton-v1"),
+            lambda d: d.update(polished_fits=["m2"]),
+            lambda d: d["config"]["fields"]["solver"].update(tolerance=1e-6),
             lambda d: d["missingness"]["excluded"].update(games=1),
             lambda d: d["games"][0].update(teachers=[[0, 1]]),
         ):
@@ -686,6 +772,7 @@ class FixtureRunTests(unittest.TestCase):
         exp = self.config.expected
         for name in (
             "arena_revision",
+            "python",
             "riichienv",
             "lisjong_revision",
             "native_extension",
@@ -890,6 +977,70 @@ class FixtureRunTests(unittest.TestCase):
         if self.out.exists():
             self.assertIn("wall-time", self.saved()["stop_reason"])
         assert_no_children(self)
+
+    def test_the_output_limit_leaves_room_for_the_result(self):
+        size = sum(f["bytes"] for f in self.result["files"].values())
+        limits = replace(
+            self.config.limits,
+            max_run_bytes=size + self.config.limits.max_output_bytes - 1,
+        )
+        with self.assertRaisesRegex(Stop, "disk limit"):
+            fx.rehearse(
+                self.root, self.out, WORKER, replace(self.config, limits=limits)
+            )
+
+    def test_the_command_line_names_the_config(self):
+        for command in (
+            ["run", "s", "i", "m", "o", "--worker-sha256", "0", "--old-worker", "w"],
+            ["check", "s", "i", "m", "--worker-sha256", "0", "--old-worker", "w"],
+            ["verify", "o"],
+        ):
+            words = ["--worker", "w", "--learning-revision", "0"]
+            with self.assertRaisesRegex(Stop, "not the one fixed"):
+                s2.main([*command, *words, "--config-sha256", "0" * 64])
+
+    def test_the_check_command_passes_and_writes_nothing(self):
+        initial, source = self.root / "initial", self.root / "source"
+        revision = self.result["code"]["commit"]
+
+        def check(worker_sha256):
+            words = [source, initial, self.root / "m0.txt", "--worker", *WORKER]
+            words += ["--worker-sha256", worker_sha256, "--old-worker", *WORKER]
+            words += ["--learning-revision", revision]
+            words += ["--config-sha256", self.config.digest()]
+            return s2.main(["check", *map(str, words)])
+
+        before = sorted(self.root.rglob("*"))
+        # The fixture's parent manifest is not the real one, so neither may it be "fixed".
+        with (
+            patch.object(s2, "CONFIG", self.config),
+            patch.object(data, "DataPlan", lambda: self.config.data),
+            patch.object(s2, "_provenance", lambda *a, **k: {"commit": revision}),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(check(_file_digest(WORKER[0])), 0)
+            with self.assertRaisesRegex(Stop, "worker differs"):
+                check("0" * 64)
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+
+    def test_a_stop_keeps_the_fits_before_it(self):
+        real, calls = s2.fit_model, []
+
+        def third_fails(*args, **kw):
+            calls.append(1)
+            if len(calls) == 3:
+                raise WorkerError("line search failed; newton-polish-v1 refused: x")
+            return real(*args, **kw)
+
+        with (
+            patch.object(s2, "fit_model", third_fails),
+            self.assertRaises(WorkerError),
+        ):
+            fx.rehearse(self.root, self.out, WORKER, self.config)
+        saved = self.saved()
+        self.assertEqual(list(saved["fits"]), ["m1.k1", "m1.k2"])
+        self.assertEqual(saved["fit_in_progress"], "m1.k3")
+        self.assertIn("newton-polish-v1 refused", saved["stop_reason"])
 
     def test_a_failed_fit_is_final(self):
         calls = []

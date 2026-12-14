@@ -1,7 +1,7 @@
 //! Tiny synthetic decisions only (Issue #19). No game records, seeds or checkpoints.
 use super::*;
 use crate::discard::{Format, V1};
-use crate::{fit_batch, score};
+use crate::{check_fit, fit_batch, fit_batch_polish, score};
 use std::{env, fs};
 
 const LOCAL: &str = "D1 4 4,4,34,27,8 68,9,8,54,16";
@@ -501,4 +501,312 @@ fn semantic_rows_may_exceed_the_v1_limit_but_not_their_own() {
     score(format!("{header}\n{row}\n").as_bytes(), &mut out).unwrap();
     let padded = format!("{row}{}", " ".repeat(16385));
     assert!(score(format!("{header}\n{padded}\n").as_bytes(), &mut Vec::new()).is_err());
+}
+
+// -- newton-polish-v1 (Issue #25) ------------------------------------------------------
+
+/// Small sets drawn from `rows` with repetition, by a fixed generator.
+fn drawn(kind: Kind, sets: usize) -> Vec<Vec<String>> {
+    let pool = rows(kind);
+    let mut state = 1u64;
+    let mut next = |n: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % n
+    };
+    (0..sets)
+        .map(|_| {
+            (0..40 + next(60))
+                .map(|_| pool[next(pool.len())].clone())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn polish_changes_no_converged_fit_and_finishes_stalled_ones() {
+    for kind in [Kind::Local, Kind::Semantic, Kind::Tanyao] {
+        let zero = vec![0.0; kind.dims()];
+        let mut stalled = 0;
+        for set in drawn(kind, 200) {
+            let data = examples(kind, &set);
+            let plain = newton(&data, zero.clone(), MAX_ITERATIONS);
+            let (fit, polished) = newton_polish(&data, zero.clone(), MAX_ITERATIONS).unwrap();
+            assert!(fit.max_gradient <= TOLERANCE);
+            match plain {
+                Ok(old) => {
+                    assert!(polished.is_none());
+                    assert_eq!(
+                        (old.weights, old.iterations, old.backtracks),
+                        (fit.weights, fit.iterations, fit.backtracks)
+                    );
+                    assert_eq!(
+                        (old.objective, old.max_gradient),
+                        (fit.objective, fit.max_gradient)
+                    );
+                }
+                Err(error) => {
+                    stalled += 1;
+                    let (reason, trace) = polished.as_ref().unwrap();
+                    assert_eq!(error.to_string(), reason.message());
+                    assert!((1..=MAX_POLISH).contains(&trace.predicted.len()));
+                    assert_eq!(trace.gradients.len(), trace.predicted.len() + 1);
+                    assert!(trace.gradients.windows(2).all(|g| g[1] < g[0]));
+                    // An evaluation of its own, and the same result a second time.
+                    let model = Model {
+                        kind,
+                        weights: fit.weights.clone(),
+                    };
+                    assert_eq!(
+                        model.stationarity(&data).unwrap(),
+                        (fit.objective, fit.max_gradient)
+                    );
+                    let (again, _) = newton_polish(&data, zero.clone(), MAX_ITERATIONS).unwrap();
+                    assert_eq!(again.weights, fit.weights);
+                    let line = record(&fit, polished.as_ref());
+                    assert!(line.starts_with("FIT2 solver=newton-polish-v1 stalled="));
+                }
+            }
+        }
+        println!("{kind:?}: {stalled} stalled");
+        assert!(stalled > 0, "{kind:?}: no stalled fit was exercised");
+    }
+}
+
+#[test]
+fn an_ordinary_iteration_limit_is_never_polished() {
+    for kind in [Kind::Local, Kind::Semantic, Kind::Tanyao] {
+        let data = examples(kind, &rows(kind));
+        let zero = vec![0.0; kind.dims()];
+        let needed = newton(&data, zero.clone(), MAX_ITERATIONS)
+            .unwrap()
+            .iterations;
+        for limit in 0..needed {
+            let error = newton_polish(&data, zero.clone(), limit)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(
+                    "Newton did not converge; newton-polish-v1 refused: the iterations ran out"
+                ),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn other_failures_are_never_polished() {
+    let data = examples(Kind::Local, &rows(Kind::Local));
+    for (data, init, message) in [
+        (
+            &[][..],
+            vec![0.0; 8],
+            "no rows or a row of another dimension",
+        ),
+        (
+            &data,
+            vec![0.0; 19],
+            "no rows or a row of another dimension",
+        ),
+        (&data, vec![f64::NAN; 8], "non-finite objective or gradient"),
+        (
+            &data,
+            vec![f64::INFINITY; 8],
+            "non-finite objective or gradient",
+        ),
+    ] {
+        let error = newton_polish(data, init, MAX_ITERATIONS).unwrap_err();
+        assert_eq!(error.to_string(), message); // the original stop, nothing added
+    }
+    // Only a search whose every trial was finite counts as stalled.
+    assert_eq!(armijo(1.0, 0.0, |_| 0.0), Err(Refused::Direction));
+    assert_eq!(armijo(1.0, f64::NAN, |_| 0.0), Err(Refused::Direction));
+    assert_eq!(
+        armijo(1.0, -1.0, |_| 1.0),
+        Err(Refused::Exhausted { finite: true })
+    );
+    assert_eq!(
+        armijo(1.0, -1.0, |t| if t == 1.0 { f64::NAN } else { 1.0 }),
+        Err(Refused::Exhausted { finite: false })
+    );
+}
+
+#[test]
+fn only_finite_searches_and_unbroken_runs_count_as_stalled() {
+    let finite = Refused::Exhausted { finite: true };
+    assert_eq!(finite.stalled(), Some(Stalled::LineSearch));
+    for (refused, message) in [
+        (Refused::Exhausted { finite: false }, "line search failed"),
+        (Refused::Direction, "not a descent direction"),
+    ] {
+        assert_eq!((refused.stalled(), refused.message()), (None, message));
+    }
+    assert_eq!(crept(4, 1e-16, 2.0), 5);
+    for predicted in [1e-12, 0.0, -1e-16, f64::NAN, f64::INFINITY] {
+        assert_eq!(crept(4, predicted, 2.0), 0, "{predicted}");
+    }
+}
+
+/// One-dimensional polish over scripted `(f, g, h)` values, one per evaluation.
+fn scripted(
+    reason: Stalled,
+    start: f64,
+    values: &[(f64, f64, f64)],
+) -> (std::result::Result<Fit, &'static str>, usize) {
+    let mut calls = 0;
+    let stall = Stall {
+        reason,
+        weights: vec![start],
+        iterations: 7,
+        backtracks: 3,
+    };
+    let result = polish(
+        |_, h| {
+            let (f, g, hessian) = values[calls];
+            calls += 1;
+            h[0] = hessian;
+            (f, vec![g])
+        },
+        &stall,
+        &mut Trace::default(),
+    );
+    (result, calls)
+}
+
+#[test]
+fn each_polish_condition_refuses() {
+    let line = Stalled::LineSearch;
+    let ok = (2.0, 2e-9, 1.0);
+    let end = (2.0, 1e-10, 1.0);
+    let (fit, calls) = scripted(line, 0.0, &[ok, end]);
+    let fit = fit.unwrap();
+    assert_eq!((fit.iterations, fit.backtracks, calls), (7, 3, 2));
+    assert_eq!((fit.weights[0], fit.max_gradient), (-2e-9, 1e-10));
+
+    let refused = |values: &[(f64, f64, f64)]| scripted(line, 0.0, values).0.unwrap_err();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for at in [(bad, 2e-9, 1.0), (2.0, bad, 1.0), (2.0, 2e-9, bad)] {
+            let what = "non-finite objective, gradient or Hessian";
+            assert_eq!(refused(&[at]), what); // at the start
+            assert_eq!(refused(&[ok, at]), what); // after an update
+        }
+        let (result, calls) = scripted(line, bad, &[ok, end]);
+        assert_eq!((result.unwrap_err(), calls), ("weights out of range", 0));
+    }
+    // No positive definite Hessian, or a direction that is not finite.
+    for h in [0.0, -1.0] {
+        assert_eq!(refused(&[(2.0, 2e-9, h)]), "no finite Newton direction");
+    }
+    assert_eq!(
+        refused(&[(2.0, 1e300, 1e-300)]),
+        "no finite Newton direction"
+    );
+    // A predicted decrease that is zero, or that the objective could still show.
+    let predicted = "the predicted decrease is not positive and below the rounding";
+    assert_eq!(refused(&[(2.0, 0.0, 1.0)]), predicted);
+    assert_eq!(refused(&[(2.0, 1e-200, 1.0)]), predicted); // underflows to zero
+    assert_eq!(refused(&[(2.0, 1.5e-7, 1.0)]), predicted); // 2.25e-14 > 2e-14
+    assert!(scripted(line, 0.0, &[(2.0, 1.4e-7, 1.0), end]).0.is_ok());
+    assert_eq!(refused(&[(0.1, 1.1e-7, 1.0)]), predicted); // the scale is never below 1
+    // A step out of the weight range.
+    assert_eq!(
+        scripted(line, 1e6, &[(2.0, -2e-9, 2.5e-4)]).0.unwrap_err(),
+        "weights out of range"
+    );
+    let (result, calls) = scripted(line, 2e6, &[ok, end]);
+    assert_eq!((result.unwrap_err(), calls), ("weights out of range", 0));
+    // The gradient must shrink at every update.
+    for g in [2e-9, 3e-9] {
+        assert_eq!(refused(&[ok, (2.0, g, 1.0)]), "the gradient did not shrink");
+    }
+    // The objective may not rise over the start by more than its rounding, even if the
+    // gradient has converged; slow rises add up.
+    assert_eq!(
+        refused(&[ok, (2.0 + 3e-13, 1e-10, 1.0)]),
+        "the objective rose"
+    );
+    assert!(
+        scripted(line, 0.0, &[ok, (2.0 + 1e-13, 1e-10, 1.0)])
+            .0
+            .is_ok()
+    );
+    assert_eq!(
+        refused(&[ok, (2.0 + 1.5e-13, 1.9e-9, 1.0), (2.0 + 3e-13, 1e-10, 1.0)]),
+        "the objective rose"
+    );
+    // Exactly five updates: the start and five evaluations, never a sixth.
+    let slow: Vec<_> = (0..9)
+        .map(|i| (2.0, 9e-9 - 1e-9 * f64::from(i), 1.0))
+        .collect();
+    let (result, calls) = scripted(line, 0.0, &slow);
+    assert_eq!(
+        (result.unwrap_err(), calls),
+        (
+            "not converged after the last allowed update",
+            1 + MAX_POLISH
+        )
+    );
+    let mut fifth = slow[..MAX_POLISH].to_vec();
+    fifth.push(end);
+    assert!(scripted(line, 0.0, &fifth).0.is_ok());
+    // An iteration limit needs its run of steps below the rounding.
+    let limit = |creep| scripted(Stalled::Iterations { creep }, 0.0, &[ok, end]);
+    let (result, calls) = limit(MIN_CREEP - 1);
+    assert_eq!(
+        (result.unwrap_err(), calls),
+        ("the iterations ran out without a stall", 0)
+    );
+    assert!(limit(MIN_CREEP).0.is_ok());
+}
+
+#[test]
+fn cli_polish_is_opt_in_and_a_saved_model_can_be_checked() {
+    let kind = Kind::Tanyao;
+    let temp = |name: &str| {
+        env::temp_dir().join(format!("lisjong-polish-{name}-{}.tmp", std::process::id()))
+    };
+    let (old, new) = (temp("old"), temp("new"));
+    let n = rows(kind).len();
+    let train = rows(kind)
+        .iter()
+        .map(|r| format!("{r}\n"))
+        .collect::<String>();
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    fit_batch(kind, train.as_bytes(), &old, n, &mut first).unwrap();
+    fit_batch_polish(kind, train.as_bytes(), &new, n, &mut second).unwrap();
+    assert_eq!(fs::read(&old).unwrap(), fs::read(&new).unwrap());
+    let first = String::from_utf8(first).unwrap();
+    let second = String::from_utf8(second).unwrap();
+    assert!(first.starts_with("FIT1 "));
+    assert!(second.starts_with("FIT2 solver=newton-polish-v1 stalled=none "));
+    assert!(second.contains(" updates=0 predicted=- gradients=- objectives=- "));
+    let end = |s: &str| s[s.find("objective=").unwrap()..].to_string();
+    assert!(second.ends_with(&end(&first)));
+    // The check evaluates the saved weights on exactly the training rows.
+    let model = fs::read_to_string(&new).unwrap();
+    let mut out = Vec::new();
+    check_fit(&model, train.as_bytes(), n, &mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("CHECK1 {}", end(&first))
+    );
+    for (model, count) in [
+        (model.clone(), n - 1),
+        (model.clone(), n + 1),
+        (model.replace("semantic-v2", "semantic-v1"), n),
+        (model.replacen(' ', " NaN ", 1), n),
+    ] {
+        assert!(check_fit(&model, train.as_bytes(), count, &mut Vec::new()).is_err());
+    }
+    // Bad rows and an existing path leave nothing behind.
+    let gone = temp("gone");
+    let bad = fit_batch_polish(kind, &train.as_bytes()[1..], &gone, n, &mut Vec::new());
+    assert!(bad.is_err() && !gone.exists());
+    assert!(fit_batch_polish(kind, train.as_bytes(), &new, n, &mut Vec::new()).is_err());
+    assert_eq!(fs::read_to_string(&new).unwrap(), model);
+    for path in [old, new] {
+        fs::remove_file(path).unwrap();
+    }
 }
