@@ -80,6 +80,26 @@ python -B -m unittest -v adapters.test_one_player_v2
 
 同じモデルでのv1のC2腕との一致（要求bytes、スコア、選択）、HSと固定親単体の同じ判断での一致、G外の全腕とXの一致、決定性、腕と集計の取り違え・別形式のモデル・worker異常での停止を確認する。`LISJONG_LEARNING_OLD_WORKER` に #19 のworkerを指定すると、新旧workerの応答も比べる。#19・S2のモデルは読まない。
 
+### 外側の監督（`scripts/s3_launch.py`）
+
+[s3_launch.py](../scripts/s3_launch.py) は、Arenaの `lisjong_arena.learning_one_player_v2` の `run` と `verify` をsystemdの一時サービスとして1回ずつ起動し、外側から時間とメモリを監督する。時計の監視と停止は S2 の [s2_launch.py](../scripts/s2_launch.py) の関数を変更せずに使う。対局、判定、入力の照合はArenaが行う。
+
+| 期限（起動前の1つの時刻からの絶対値、`CLOCK_MONOTONIC_RAW`） | 本実行 | 合成リハーサル |
+| --- | ---: | ---: |
+| 対局の終了 | 12,600秒 | 3,000秒（短縮だけできる） |
+| 検証の終了 | 14,100秒 | 3,300秒 |
+| 照合とコピーを含む全体 | 14,400秒 | 3,600秒 |
+
+- 全process合計のメモリは2 GiB、swapは0、出力は合計256 MiBまで。期限超過、メモリ超過、時計の飛び、監視の途絶で、サービスの全processを止める。
+- `check` は対局せずに、版・worker・wheel・空き容量・電源と、Arenaが実入力から作るplanのdigestを確かめる。`run` は承認済みのplan digestと一致したときだけ始まり、証跡のディレクトリがあれば二度は始まらない。
+- 検証に通った出力だけを別の場所へコピーし、digestの一致を確かめる。停止した実行の途中の記録はコピーせず、結果として使わない。
+
+```sh
+python -B -m unittest -v scripts.test_s3_launch scripts.test_s2_launch
+```
+
+`test_s3_launch` は、Arenaの代わりの小さなmoduleを実際のコマンドで起動し、期限超過時の全processの停止、メモリ超過、出力の拒否、検証の不一致、planの不一致、二重起動の拒否を確かめる（systemdのユーザーマネージャーが必要）。
+
 ## 未確認
 
 - engineの一人麻雀で実際に現れる合法手の組（暗槓・九種九牌の出現、宣言牌の候補）と、lisjongの待ち判定とengineの和了判定の一致は、Arena #637 が試験する。
