@@ -225,7 +225,14 @@ class ArmPolicy:
 
     C0 and C2 own one worker `score` stream (model checked before spawning). Use the
     arm as a context manager: a clean worker exit is required at the end.
+
+    The class attributes are the v1 arm table. `one_player_arms_v2` (Issue #29)
+    subclasses with its own; v1 arms and behaviour stay as they are.
     """
+
+    arms = ARMS
+    model_versions = MODEL_VERSIONS
+    rule_policies = {"E": ReferencePolicy}  # arms without a worker or model
 
     def __init__(
         self,
@@ -237,16 +244,16 @@ class ArmPolicy:
         timeout: float | None = None,
         record: bool = False,
     ):
-        if arm not in ARMS:
+        if arm not in self.arms:
             raise ValueError("unknown one-player arm")
         self.arm = arm
         self.process = None
-        if arm == "E":
+        if arm in self.rule_policies:
             if (worker, model, expected_sha256, timeout) != (None,) * 4 or record:
-                raise ValueError("arm E takes no worker or model")
-            inner = ReferencePolicy()
+                raise ValueError(f"arm {arm} takes no worker or model")
+            inner = self.rule_policies[arm]()
         else:
-            version = MODEL_VERSIONS[arm]
+            version = self.model_versions[arm]
             check_batch_model(model, expected_sha256, version)  # before spawning
             if not isinstance(timeout, (int, float)) or not isfinite(timeout):
                 raise ValueError("a finite worker timeout is required")
@@ -315,8 +322,11 @@ class GateSummary:
     discard (the #17 definition). Counts only; foreign analyses are refused.
     """
 
+    arms = ARMS
+    schema = SUMMARY_SCHEMA
+
     def __init__(self, arm: str):
-        if arm not in ARMS:
+        if arm not in self.arms:
             raise ValueError("unknown one-player arm")
         self._arm = arm
         self._stages = dict.fromkeys(Stage, 0)
@@ -346,7 +356,7 @@ class GateSummary:
 
     def document(self) -> dict:
         return {
-            "schema": SUMMARY_SCHEMA,
+            "schema": self.schema,
             "gate": GATE_VERSION,
             "arm": self._arm,
             "decisions": sum(self._stages.values()),

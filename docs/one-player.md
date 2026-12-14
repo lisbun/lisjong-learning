@@ -58,6 +58,28 @@ python -B -m unittest -v adapters.test_one_player
 
 Xの各規則と同点処理、Eの全候補との照合、G境界（打牌順9/10）と段階、C0/C2の要求bytesと #19 の採点経路との一致、G外でworkerへ要求しないこと、モデル同一性の拒否、workerの異常・方策エラー時の停止と回収、`GateSummary` の件数・再介入・拒否、決定性、公開名と版を確認する。合成モデルは試験用の使い捨てで、#19 のモデルは読まない。
 
+## v2：S3の4腕（Issue #29）
+
+[Issue #29](https://github.com/lisbun/lisjong-learning/issues/29) の計画v1・v1.1に従う別の公開interface。腕の表だけが違い、G-v1、X、段階、`D3` 要求、同点処理、workerの扱い、失敗時の停止は上と同じ実装を使う。v1の腕、公開名、版は変えない。
+
+| arm | G内の選択 |
+| --- | --- |
+| M2 | S2（[#25](https://github.com/lisbun/lisjong-learning/issues/25)）の全TRAIN意味特徴モデル |
+| M0 | #19 の全TRAIN意味特徴モデル。**上の表と Arena #637 の「C2」と同じ** |
+| E | 上と同じ参照方策 |
+| HS | lisjong `PlacementAwareSpeedCallPolicy()`（設定なし）。四人比較の[固定親](monzen-gate.md)のG内の打牌。同点処理は固定親のまま |
+
+- 接点は [host_one_player_v2.py](../adapters/host_one_player_v2.py)（`lisjong-learning-one-player-host-v2`）、腕は [one_player_arms_v2.py](../adapters/one_player_arms_v2.py)。集計は同じ件数を `lisjong-learning-one-player-gate-summary-v2` として返す。
+- M2とM0は同じ見出しのモデルなので、取り違えは見出しでは分からない。実行側がSHA-256で束縛する。
+- HSはG内の打牌だけ。立直、待ち選択、鳴き、守備は呼ばれないので、Heuristic Stable全体の比較ではない。版は導入済みのlisjongで、実行側が束縛する。
+- 指標、判定、標本数、seed、費用、停止条件は Issue #29 を正本とし、局と集計はArenaが持つ。
+
+```sh
+python -B -m unittest -v adapters.test_one_player_v2
+```
+
+同じモデルでのv1のC2腕との一致（要求bytes、スコア、選択）、HSと固定親単体の同じ判断での一致、G外の全腕とXの一致、決定性、腕と集計の取り違え・別形式のモデル・worker異常での停止を確認する。`LISJONG_LEARNING_OLD_WORKER` に #19 のworkerを指定すると、新旧workerの応答も比べる。#19・S2のモデルは読まない。
+
 ## 未確認
 
 - engineの一人麻雀で実際に現れる合法手の組（暗槓・九種九牌の出現、宣言牌の候補）と、lisjongの待ち判定とengineの和了判定の一致は、Arena #637 が試験する。
