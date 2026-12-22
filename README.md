@@ -66,7 +66,7 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [Issue #25](https://github.com/lisbun/lisjong-learning/issues/25) の[強豪botの教師・データ量・断么九距離1列の比較（S2）](docs/s2-teacher-volume.md)は、`cargo test --locked`、`cargo build --locked` の後に `python -B -m unittest -v adapters.test_process adapters.test_tanyao_features scripts.test_compare_s2 scripts.test_s2_launch` で試験する。lisjong #400 以降の `lisjong` と、Arenaの `src` をPYTHONPATHに加える。C3はオフラインの比較専用で、**実データでの学習と評価はまだ行っていない**。
 
-[lisjong-project #155](https://github.com/lisbun/lisjong-project/issues/155) のT0、[全席復元の費用と行動ごとの成立性の計測](docs/t0-restore-cost.md)は、同じ環境で `python -B -m unittest -v scripts.test_t0_inventory scripts.test_t0_stats scripts.test_t0_restore scripts.test_t0_launch` で試験する。実牌譜の計測は、固定した実行票と個別承認があるまで行わない。
+[lisjong-project #155](https://github.com/lisbun/lisjong-project/issues/155) のT0、[全席復元の費用と行動ごとの成立性の計測](docs/t0-restore-cost.md)は、同じ環境（Arenaの `tests` もPYTHONPATHに加える）で `python -B -m unittest -v scripts.test_t0_inventory scripts.test_t0_stats scripts.test_t0_restore scripts.test_t0_launch` で試験する。実牌譜の計測は、固定した実行票と個別承認があるまで行わない。
 
 ## 変更の検査
 

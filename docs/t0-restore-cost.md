@@ -106,7 +106,7 @@ python -B -m scripts.t0_launch check HOME <同じ版> --source DIR --s2-result F
 python -B -m scripts.t0_launch run HOME <同じ版> --source DIR --s2-result FILE
 ```
 
-`check` は識別子を確かめるだけで、原本を開かず、1回だけの起動も使わない。`run` は承認②の後に1回だけ。`evidence/t0-run` が2回目を拒む。
+`build --full` は176卓の合成に数分かかる。計測の30分には含まない。`check` は識別子を確かめるだけで、原本を開かず、1回だけの起動も使わない。`run` は承認②の後に1回だけ。`evidence/t0-run` が2回目を拒む。
 
 出力は `a.jsonl` と `b.jsonl`（卓ごとの件数・ハッシュ・時間）、`result.json`。教師行、牌、合法手の一覧は書かない。`verify` は原本を開かずに、照合・上限・判定をすべて記録から作り直す。出力はGitに入れない。
 
