@@ -69,6 +69,16 @@ class CommandTests(unittest.TestCase):
             parsed("run", self.home, "--python", "3.14.6")
         self.assertEqual(parsed("rehearse", self.home, "--python", "3").python, "3")
 
+    def test_a_linked_source_reaches_the_run_as_a_link(self):
+        """The reader of the raw logs refuses links, so nobody may resolve them first."""
+        link = self.home / "link"
+        link.symlink_to(self.home)
+        args = tl.parse(
+            ["run", str(self.home), *PINS, "--source", str(link), "--s2-result", "/r"]
+        )
+        self.assertEqual(args.source, link)
+        self.assertIn(link, tl.units(args)[0].command)
+
     def test_the_check_has_the_inputs_of_the_run_and_no_output(self):
         args = parsed("run", self.home)
         run, _, out = tl.units(args)
@@ -89,24 +99,77 @@ class CommandTests(unittest.TestCase):
         )
         self.assertNotIn(str(out), seen[0])
 
-    def test_output_and_logs_share_one_limit(self):
-        out, logs = self.home / "o", self.home / "l"
-        out.mkdir()
-        logs.mkdir()
-        (out / "x").write_bytes(b"x" * 60)
-        (logs / "y").write_bytes(b"y" * 60)
-        name = "output and logs within the limit"
+
+class SizeTests(unittest.TestCase):
+    """16 MiB for everything on the disk at the end, through the whole launch path."""
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.out, self.logs = self.tmp / "o/out", self.tmp / "evidence/t0-run"
+
+    def go(self, size: int, evidence: str = "", **limits):
+        """Units that leave `size` bytes in the output and `evidence` in the record."""
+
+        def run_unit(unit, logs, origin):
+            self.out.mkdir(parents=True, exist_ok=True)
+            (self.out / "x").write_bytes(b"x" * (size - 10))
+            (logs / "y").write_bytes(b"y" * 10)
+            return {"ok": True}, {"said": evidence}, None
+
+        with (
+            patch.object(sl, "run_unit", run_unit),
+            patch.object(sl, "run_accepted", lambda out: {"ok": True}),
+            patch.object(sl, "verify_accepted", lambda out, log: {"ok": True}),
+            patch.object(tl, "preflight", return_value={"ok": True}),
+            patch.object(tl, "identities", return_value={"ok": True}),
+            patch.multiple(tl, **{"RECORD_BYTES": tl.RECORD_BYTES, **limits}),
+        ):
+            units = [sl.Unit(name, [], 60.0, 60) for name in ("run", "verify")]
+            try:
+                done = tl.launch(None, *units, self.out, self.logs)
+            except sl.LaunchStop as error:
+                done = str(error)
+        saved = json.loads((self.logs / "launch.json").read_text())
+        return done, saved, tl.used(self.out, self.logs)
+
+    def test_the_room_for_the_record_is_kept(self):
+        done, saved, size = self.go(tl.MAX_BYTES - tl.RECORD_BYTES)
+        self.assertEqual(done, saved)
+        self.assertEqual(saved["status"], "PASS")
+        self.assertLessEqual(size, tl.MAX_BYTES)
+
+    def test_one_byte_less_room_is_a_stop(self):
+        done, saved, _ = self.go(tl.MAX_BYTES - tl.RECORD_BYTES + 1)
+        self.assertEqual((done, saved["status"]), ("after", "STOP"))
+        checks = saved["stages"]["after"]["checks"]
+        self.assertIs(checks["output, logs and the last record fit"], False)
+
+    def test_a_record_that_alone_exceeds_the_limit_is_no_pass(self):
+        """The case of the review: everything fits until `launch.json` is written."""
+        done, saved, size = self.go(tl.MAX_BYTES - 1, RECORD_BYTES=0)
+        self.assertIs(saved["stages"]["after"]["checks"]["nothing stopped"], True)
+        self.assertGreater(size, tl.MAX_BYTES)
+        self.assertEqual((done, saved["status"]), ("final size", "STOP"))
+
+    def test_a_record_beyond_its_room_is_no_pass(self):
+        full = tl.MAX_BYTES - tl.RECORD_BYTES
+        done, saved, _ = self.go(full, evidence="e" * tl.RECORD_BYTES)
+        self.assertEqual((done, saved["status"]), ("final size", "STOP"))
+
+    def test_a_stopped_arm_and_an_empty_output_are_no_pass(self):
+        self.out.mkdir(parents=True)
+        self.logs.mkdir(parents=True)
         with patch.object(tl, "identities", return_value={}):
-            for limit, good in ((120, True), (119, False)):
-                with patch.object(tl, "MAX_BYTES", limit):
-                    self.assertIs(tl.after(None, out, logs)[name], good)
-            (out / "stopped.json").write_text("{}")
-            self.assertIs(tl.after(None, out, logs)["nothing stopped"], False)
+            self.assertIn(False, tl.after(None, self.out, self.logs).values())
+            (self.out / "x").write_text("x")
+            self.assertNotIn(False, tl.after(None, self.out, self.logs).values())
+            (self.out / "stopped.json").write_text("{}")
+            self.assertIn(False, tl.after(None, self.out, self.logs).values())
 
 
 @unittest.skipUnless(user_manager(), "no systemd user manager")
 class UnitTests(unittest.TestCase):
-    """The whole `launch` as `main` calls it, around stand-ins for the two commands."""
+    """The `launch` that `main` calls, with real units of stand-ins for both commands."""
 
     def go(self, code=RUN, argv=("completed", "10"), deadline=60.0, memory=sl.MEMORY):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -116,16 +179,12 @@ class UnitTests(unittest.TestCase):
             f"{name}-run", [*python, code, out, *argv], deadline, 120, memory=memory
         )
         verify = sl.Unit(f"{name}-verify", [*python, VERIFY, out, "yes"], 90.0, 120)
-        with patch.object(tl, "identities", return_value={"ok": True}):
+        with (
+            patch.object(tl, "identities", return_value={"ok": True}),
+            patch.object(tl, "preflight", return_value={"ok": True}),
+        ):
             try:
-                sl.launch(
-                    run,
-                    verify,
-                    out,
-                    logs,
-                    lambda: {"ok": True},
-                    lambda: tl.after(None, out, logs),
-                )
+                tl.launch(None, run, verify, out, logs)
             except sl.LaunchStop:
                 pass
         for unit in (run, verify):
@@ -138,7 +197,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(self.go()[0], "PASS")
 
     def test_too_much_output_stops_at_the_end(self):
-        size = str(tl.MAX_BYTES)
+        size = str(tl.MAX_BYTES - tl.RECORD_BYTES)
         self.assertEqual(self.go(argv=("completed", size)), ("STOP", "after"))
 
     def test_time_memory_and_left_processes_stop(self):

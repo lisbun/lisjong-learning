@@ -25,7 +25,8 @@ from scripts import s2_launch as sl
 
 RUN_DEADLINE = 1500.0
 VERIFY_DEADLINE = 1700.0  # what is left of `s2_launch.TOTAL` is for a stop and records
-MAX_BYTES = 16 << 20
+MAX_BYTES = 16 << 20  # output and logs, the last record included
+RECORD_BYTES = 1 << 20  # kept free for that record, `launch.json`
 MIN_FREE_BYTES = 1 << 30
 
 
@@ -128,13 +129,36 @@ def preflight(args, run: sl.Unit) -> dict:
     return checks
 
 
+def used(out: Path, logs: Path) -> int:
+    return sl.output_bytes(out) + sl.output_bytes(logs)
+
+
 def after(args, out: Path, logs: Path) -> dict:
-    size = sl.output_bytes(out) + sl.output_bytes(logs)
+    """The last checks before `launch.json` is written, with room left for it."""
     return {
         **identities(args),
         "nothing stopped": not (out / "stopped.json").exists(),
-        "output and logs within the limit": 0 < size <= MAX_BYTES,
+        "output, logs and the last record fit": sl.output_bytes(out) > 0
+        and used(out, logs) + RECORD_BYTES <= MAX_BYTES,
     }
+
+
+def launch(args, run: sl.Unit, verify: sl.Unit, out: Path, logs: Path) -> dict:
+    """The launch of `s2_launch`, and the size once more with its record on the disk."""
+    done = sl.launch(
+        run,
+        verify,
+        out,
+        logs,
+        lambda: preflight(args, run),
+        lambda: after(args, out, logs),
+    )
+    size = used(out, logs)
+    if size > MAX_BYTES:  # the record outgrew its room: this is no PASS
+        done |= {"status": "STOP", "stage": "final size", "bytes": size}
+        sl.save(logs / "launch.json", done, "w")
+        raise sl.LaunchStop("final size")
+    return done
 
 
 def parse(argv):
@@ -152,7 +176,8 @@ def parse(argv):
     args = parser.parse_args(argv)
     args.home = args.home.resolve()
     if args.command != "rehearse":
-        args.source, args.s2_result = args.source.resolve(), args.s2_result.resolve()
+        args.source = args.source.absolute()  # links stay visible, to be refused
+        args.s2_result = args.s2_result.resolve()
         if args.python != sl.PYTHON:
             parser.error("the measurement needs the pinned Python")
     return args
@@ -176,14 +201,7 @@ def main(argv=None) -> int:
         print(json.dumps(checks, indent=2))
         return 0 if all(v is True for v in checks.values()) else 1
     try:
-        done = sl.launch(
-            run,
-            verify,
-            out,
-            logs,
-            lambda: preflight(args, run),
-            lambda: after(args, out, logs),
-        )
+        done = launch(args, run, verify, out, logs)
     except sl.LaunchStop as error:
         print(f"STOP at {error}; see {logs}/launch.json. No retry.", file=sys.stderr)
         return 1

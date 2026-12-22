@@ -55,69 +55,76 @@ def _spread(values: list) -> dict:
     }
 
 
-def _fit(pairs: list, clock: str) -> dict | None:
-    """materialize seconds = f per game + v per decision, from the two totals."""
-    a, b = [sum(r["materialize"][clock] for r in side) for side in zip(*pairs)]
-    n, m = [sum(r["opportunities"] for r in side) for side in zip(*pairs)]
-    if m <= n:
+def _project(games: list, clock: str, rule: Rule) -> dict | None:
+    """One group of (A, B) games on its own: the parts of the cost and the day hours.
+
+    Reading, checking and parsing a log (`load`, from arm A, whose cache was cold) and the
+    decisions of a seat come from every A of the group. materialize seconds = f per game
+    + v per decision, from the two totals of the games that B restored too.
+    """
+    seats = sum(s["category"] == SELECTED for x, _ in games for s in x["seats"])
+    pairs = [(x, y) for x, y in games if y["supported"]]
+    n, m = [sum(p[k]["opportunities"] for p in pairs) for k in (0, 1)]
+    if not seats or m <= n:
         return None
+    a, b = [sum(p[k]["materialize"][clock] for p in pairs) for k in (0, 1)]
     v = (b - a) / (m - n)
-    return {"per_game": (a - v * n) / len(pairs), "per_decision": v}
+    f = (a - v * n) / len(pairs)
+    load = sum(x["load"][clock] for x, _ in games) / len(games)
+    decisions = rule.day_seats * sum(x["opportunities"] for x, _ in games) / seats
+    return {
+        "load_per_game": load,
+        "per_game": f,
+        "per_decision": v,
+        "day_decisions": decisions,
+        "day_hours": [(g * (f + load) + decisions * v) / 3600 for g in rule.day_games],
+    }
 
 
-def _hours(fit: dict, load: float, decisions: float, rule: Rule) -> list[float]:
-    each = fit["per_game"] + load
-    return [(g * each + decisions * fit["per_decision"]) / 3600 for g in rule.day_games]
-
-
-def _stable(whole: list, halves: list, rule: Rule) -> bool:
+def _stable(groups: dict, rule: Rule) -> bool:
+    """Both parts make sense everywhere and each half agrees with the whole at both ends."""
+    if any(
+        g is None or g["per_decision"] <= 0 or g["per_game"] < 0
+        for g in groups.values()
+    ):
+        return False
+    whole = groups["whole"]["day_hours"]
     return all(
         abs(h - w) <= rule.max_half_deviation * w
-        for half in halves
-        for h, w in zip(half, whole, strict=True)
+        for name in ("even", "odd")
+        for h, w in zip(groups[name]["day_hours"], whole, strict=True)
     )
 
 
 def cost(a: list, b: list, rule: Rule) -> dict:
     """Both arms over the games that both restored, and the day scenarios.
 
-    One decision is one opportunity of a target seat, forced ones included. Reading,
-    checking and parsing a log (`load`) is taken from arm A, whose cache was cold.
+    One decision is one opportunity of a target seat, forced ones included. A half is every
+    other game in the fixed order, set before exclusions: a game never changes its half.
     """
-    pairs = [(x, y) for x, y in zip(a, b, strict=True) if y["supported"]]
-    seats = sum(sum(s["category"] == SELECTED for s in x["seats"]) for x in a)
-    decisions = rule.day_seats * sum(x["opportunities"] for x in a) / seats
+    games = list(zip(a, b, strict=True))
+    pairs = [(x, y) for x, y in games if y["supported"]]
+    halves = {"whole": games, "even": games[::2], "odd": games[1::2]}
     out = {
         "games": {"all": len(a), "both_arms": len(pairs)},
-        "a_seats": seats,
+        "a_seats": sum(s["category"] == SELECTED for x in a for s in x["seats"]),
         "a_decisions": sum(x["opportunities"] for x in a),
-        "day_decisions": decisions,
         "clocks": {},
     }
     verdicts = set()
     for clock in CLOCKS:
-        load = sum(x["load"][clock] for x in a) / len(a)
-        fits = [_fit(p, clock) for p in (pairs, pairs[::2], pairs[1::2]) if p]
-        ok = len(fits) == 3 and all(
-            f is not None and f["per_decision"] > 0 and f["per_game"] >= 0 for f in fits
-        )
-        hours = [_hours(f, load, decisions, rule) if f else None for f in fits]
-        stable = ok and _stable(hours[0], hours[1:], rule)
-        if stable and hours[0][1] <= rule.limit_hours:
+        groups = {name: _project(g, clock, rule) for name, g in halves.items()}
+        stable = _stable(groups, rule)
+        low, high = groups["whole"]["day_hours"] if stable else (None, None)
+        if stable and high <= rule.limit_hours:
             verdicts.add(FAST)
-        elif stable and hours[0][0] > rule.limit_hours:
+        elif stable and low > rule.limit_hours:
             verdicts.add(SLOW)
         else:
             verdicts.add(HOLD)
-        both = [[r["materialize"][clock] for r in side] for side in zip(*pairs)]
+        both = [[p[k]["materialize"][clock] for p in pairs] for k in (0, 1)]
         out["clocks"][clock] = {
-            "load_per_game": load,
-            "fits": {
-                k: v for k, v in zip(("whole", "even", "odd"), fits, strict=False)
-            },
-            "day_hours": {
-                k: v for k, v in zip(("whole", "even", "odd"), hours, strict=False)
-            },
+            "groups": groups,
             "stable": stable,
             "a": _spread(both[0]),
             "b": _spread(both[1]),
@@ -207,14 +214,19 @@ def passes(records: list) -> dict:
 
 
 def population(records: list) -> dict:
-    """Seats and decisions by category; a bot's operator is not its model version."""
+    """Seats and decisions by category; a bot's operator is not its model version.
+
+    A seat of an excluded game is a target without a measurement, not one of zero.
+    """
     out = {}
     for name in (SELECTED, KNOWN, OTHER):
-        seats = [s for r in records for s in r["seats"] if s["category"] == name]
+        seats = [(r, s) for r in records for s in r["seats"] if s["category"] == name]
+        restored = [s for r, s in seats if r["supported"]]
         out[name] = {
-            "seats": len(seats),
-            "bots": len({s["bot"] for s in seats}),
-            "decisions": sum(s["choices"] + s["forced"] for s in seats),
+            "target_seats": len(seats),
+            "restored_seats": len(restored),
+            "bots": len({s["bot"] for _, s in seats}),
+            "decisions_of_restored": sum(s["choices"] + s["forced"] for s in restored),
         }
     return out
 

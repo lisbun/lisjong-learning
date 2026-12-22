@@ -17,6 +17,7 @@ import json
 import multiprocessing
 import os
 import resource
+import stat
 import sys
 import time
 from collections import Counter
@@ -106,18 +107,58 @@ class Table:
         return {Seat(n): bot for n, bot in enumerate(self.bots)}
 
 
+def _plain(status: os.stat_result) -> None:
+    if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
+        raise Stop("a TRAIN log is a link or no regular file; it stays closed")
+
+
 class Raws:
-    """The only reader of raw logs. It knows the TRAIN games and refuses the rest."""
+    """The only reader of raw logs. It knows the TRAIN games and refuses the rest.
+
+    A TRAIN name could be another name of a SELECT log. So the directory is entered from
+    the root without following a link, and a file must be regular with a single name
+    before it is opened, and again on the descriptor that is read.
+    """
 
     def __init__(self, directory: Path, tables: list[Table]):
-        self._paths = {
-            t.game.game_id: directory / f"{t.game.game_id}.jsonl.gz" for t in tables
-        }
+        self._names = {t.game.game_id: f"{t.game.game_id}.jsonl.gz" for t in tables}
+        if not directory.is_absolute() or ".." in directory.parts:
+            raise Stop("the directory of the raw logs is not a plain absolute path")
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+        self._folder = os.open("/", flags)
+        try:
+            for part in directory.parts[1:]:
+                inner = os.open(part, flags, dir_fd=self._folder)
+                os.close(self._folder)
+                self._folder = inner
+        except OSError as error:
+            os.close(self._folder)
+            raise Stop("the directory of the raw logs is missing or a link") from error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        os.close(self._folder)
+
+    def _closed(self, name: str) -> None:
+        """Look at a name without opening it."""
+        _plain(os.stat(name, dir_fd=self._folder, follow_symlinks=False))
+
+    def check(self) -> None:
+        """Every TRAIN log is there under its own single name. Opens none of them."""
+        for name in self._names.values():
+            self._closed(name)
 
     def read(self, game: Game) -> bytes:
-        if game.game_id not in self._paths:
+        if game.game_id not in self._names:
             raise Stop("this is not a TRAIN game; its raw log stays closed")
-        return require_content(game, self._paths[game.game_id].read_bytes())
+        name = self._names[game.game_id]
+        self._closed(name)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with open(os.open(name, flags, dir_fd=self._folder), "rb") as handle:
+            _plain(os.fstat(handle.fileno()))
+            return require_content(game, handle.read())
 
 
 def tables(parent: bytes, plan: data.DataPlan) -> list[Table]:
@@ -224,6 +265,12 @@ def replay(materialize, events: list, game_id: str, seats: dict):
     return result, seen, _since(start)
 
 
+def contradictions(unresolved) -> set[str]:
+    """The reasons that S2 calls a contradiction, and every reason it does not know."""
+    found = {reason for reason, n in unresolved if n}
+    return found - data.TOLERATED_ROW - data.EXCLUDABLE_ROW
+
+
 def refused(result, arm: str) -> str | None:
     """The reason of an exclusion that B allows. Anything else unsupported is a STOP."""
     if result.supported is not True:
@@ -231,8 +278,7 @@ def refused(result, arm: str) -> str | None:
         if arm == "b" and reason in ONLY_IN_B:
             return reason
         raise Stop(f"arm {arm} cannot restore a game that S2 restored: {reason}")
-    fatal = {r for r, n in result.unresolved_reasons if n}
-    fatal -= data.TOLERATED_ROW | data.EXCLUDABLE_ROW
+    fatal = contradictions(result.unresolved_reasons)
     if fatal:
         raise Stop(f"a decision contradicts its legal set: {min(fatal)}")
     return None
@@ -371,7 +417,7 @@ def measure(table: Table, arm: str, raws: Raws, materialize) -> dict:
             "seat": int(s),
             "bot": bot,
             "category": table.categories[int(s)],
-            **found.get(int(s), {"choices": 0, "forced": 0}),
+            **found.get(int(s), {}),  # nothing at all for an excluded game
         }
         for s, bot in seats.items()
     ]
@@ -466,10 +512,13 @@ def arm(name: str, source: Path, s2_result: Path, out: Path, config, materialize
         _one_core()
         found = tables((source / "manifest.json").read_bytes(), config.data)
         expected = s2_counts(s2_result.read_bytes(), found, config)
-        raws, losses = Raws(source / "raw/games", found), Losses(config.data)
+        losses = Losses(config.data)
         earlier = _lines(out / "a.jsonl") if name == "b" else [None] * len(found)
         warm_up(materialize)
-        with open(out / f"{name}.jsonl", "xb") as handle:
+        with (
+            Raws(source / "raw/games", found) as raws,
+            open(out / f"{name}.jsonl", "xb") as handle,
+        ):
             for table, before in zip(found, earlier, strict=True):
                 record = measure(table, name, raws, materialize)
                 if name == "a":
@@ -510,6 +559,8 @@ def identities(source: Path, s2_result: Path, learning_revision, config) -> dict
         raise Stop("lisjong-engine differs from the pinned one")
     found = tables(parent, config.data)
     s2_counts(s2_result.read_bytes(), found, config)
+    with Raws(source.absolute() / "raw/games", found) as raws:
+        raws.check()
     return {
         "learning": {"commit": commit, "clean": not dirty},
         "environment": s2.check_environment(config.expected, materialization),
@@ -533,7 +584,8 @@ def run(
     check_cgroup: bool = True,
 ) -> dict:
     """A, then B, then the result. Runs once into a new directory; nothing is retried."""
-    source, s2_result, out = (Path(p).resolve() for p in (source, s2_result, out))
+    source = Path(source).absolute()  # links stay visible, for `Raws` to refuse
+    s2_result, out = Path(s2_result).resolve(), Path(out).resolve()
     _check_output(out)
     cgroup = s2.own_cgroup(config.limits) if check_cgroup or config == CONFIG else None
     fixed = identities(source, s2_result, learning_revision, config)
@@ -623,8 +675,13 @@ def verify(source: Path, s2_result: Path, out: Path, *, config=CONFIG) -> dict:
                 for s, bot in table.seats(name).items()
             ]:
                 raise Stop("a record of other seats")
-        if x["supported"] is not True or y["reason"] not in {None, *ONLY_IN_B}:
-            raise Stop("an exclusion that is not allowed")
+        for record, reasons in ((x, {None}), (y, {None, *ONLY_IN_B})):
+            if record["reason"] not in reasons or record["supported"] is not (
+                record["reason"] is None
+            ):
+                raise Stop("an exclusion that is not allowed")
+            if contradictions(record["unresolved"]):
+                raise Stop("an unresolved decision that is not allowed")
         same_as_s2(x, expected[table.game.game_id])
         same_as_a(y, x)
         losses.add(y)

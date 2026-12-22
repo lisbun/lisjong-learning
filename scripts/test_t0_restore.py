@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import unittest
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -21,6 +22,7 @@ from lisjong_arena.riichilab_source_pilot.materialization import (
     materialize_game,
 )
 
+from adapters.games import Game
 from adapters.run import Stop
 from scripts import t0_fixture as fixture
 from scripts import t0_restore as t0
@@ -299,6 +301,115 @@ class RuleTests(unittest.TestCase):
         t0.same_as_a(excluded, a)
 
 
+class RawTests(unittest.TestCase):
+    """What a TRAIN name may stand for. Nothing refused here is ever read."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.folder = self.root / "source/raw/games"
+        self.folder.mkdir(parents=True)
+        self.train, self.select = game_id(0), game_id(1)
+        self.secret = self.folder / f"{self.select}.jsonl.gz"
+        self.secret.write_bytes(b"SELECT")
+        self.path = self.folder / f"{self.train}.jsonl.gz"
+        self.game = Game(self.train, sha256(b"TRAIN").hexdigest(), ((Seat(0), 1),))
+        self.tables = [NS(game=self.game)]
+        self.opened, self.got = [], []
+
+    def read(self, folder=None):
+        """(content, or the reason of the refusal); notes each file opened or read."""
+        real_open, real_check = os.open, t0.require_content
+
+        def opening(path, flags, *args, **kw):
+            if not flags & os.O_DIRECTORY:
+                self.opened.append(path)
+            return real_open(path, flags, *args, **kw)
+
+        def checking(game, raw):
+            self.got.append(raw)
+            return real_check(game, raw)
+
+        with (
+            patch.object(t0.os, "open", opening),
+            patch.object(t0, "require_content", checking),
+        ):
+            try:
+                with t0.Raws(folder or self.folder, self.tables) as raws:
+                    raws.check()
+                    return raws.read(self.game)
+            except Stop as error:
+                return str(error)
+
+    def refused(self, reason, folder=None):
+        self.assertRegex(self.read(folder), reason)
+        self.assertEqual((self.opened, self.got), ([], []))
+
+    def test_a_plain_train_log_is_read_once(self):
+        self.path.write_bytes(b"TRAIN")
+        self.assertEqual(self.read(), b"TRAIN")
+        self.assertEqual(self.opened, [self.path.name])
+
+    def test_a_link_to_a_select_log_is_refused_unopened(self):
+        self.path.symlink_to(self.secret)
+        self.refused("is a link")
+        self.path.unlink()
+        self.path.hardlink_to(self.secret)
+        self.refused("is a link")
+
+    def test_a_link_that_appears_after_the_check_is_not_read(self):
+        """The name changes between the look and the opening."""
+        for link in (self.path.symlink_to, self.path.hardlink_to):
+            with self.subTest(link.__name__):
+                self.path.write_bytes(b"TRAIN")
+                with t0.Raws(self.folder, self.tables) as raws:
+                    look = raws._closed
+
+                    def swap(name, look=look, link=link):
+                        look(name)
+                        self.path.unlink()
+                        link(self.secret)
+
+                    with (
+                        patch.object(raws, "_closed", swap),
+                        patch.object(t0, "require_content", self.fail),
+                        self.assertRaises((Stop, OSError)),
+                    ):
+                        raws.read(self.game)
+                self.path.unlink()
+
+    def test_no_directory_on_the_way_may_be_a_link(self):
+        self.path.write_bytes(b"TRAIN")
+        for part in ("source", "source/raw", "source/raw/games"):
+            with self.subTest(part):
+                real = self.root / part
+                moved = real.with_name("moved")
+                real.rename(moved)
+                real.symlink_to(moved)
+                self.refused("missing or a link")
+                real.unlink()
+                moved.rename(real)
+        self.refused("absolute", Path("source/raw/games"))
+        self.refused("absolute", self.root / "source/../source/raw/games")
+        self.refused("missing or a link", self.root / "nowhere")
+        self.assertEqual(self.read(), b"TRAIN")
+
+    def test_something_else_than_a_file_is_refused(self):
+        self.path.mkdir()
+        self.refused("no regular file")
+        self.path.rmdir()
+        os.mkfifo(self.path)
+        self.refused("no regular file")
+
+    def test_a_select_game_and_changed_bytes_are_refused(self):
+        self.path.write_bytes(b"TRAIN")
+        with t0.Raws(self.folder, self.tables) as raws:
+            with self.assertRaisesRegex(Stop, "stays closed"):
+                raws.read(replace(self.game, game_id=self.select))
+            self.path.write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                raws.read(self.game)
+
+
 class RunTests(unittest.TestCase):
     """Whole runs: seven games with calls, riichi or kans and three simple deals."""
 
@@ -355,9 +466,10 @@ class RunTests(unittest.TestCase):
             t0.verify(self.source, self.s2, out, config=self.config)["verified"]
         )
         judged = result["judgement"]
-        self.assertEqual(judged["population"]["a"][stats.OTHER]["seats"], 0)
+        self.assertEqual(judged["population"]["a"][stats.OTHER]["target_seats"], 0)
         b = judged["population"]["b_diagnostic_only"]
-        self.assertEqual(sum(v["seats"] for v in b.values()), 28)
+        self.assertEqual(sum(v["target_seats"] for v in b.values()), 28)
+        self.assertEqual(sum(v["restored_seats"] for v in b.values()), 28)
         chosen = judged["support"]["7_games"]["all_teachers"]
         offered = {f for f in stats.FAMILIES if chosen[f]["offered"]}
         self.assertLessEqual({"discard", "chi", "pon"}, offered)
@@ -410,6 +522,13 @@ class RunTests(unittest.TestCase):
         )
         judged = result["judgement"]
         self.assertEqual(judged["cost"]["games"], {"all": 7, "both_arms": 6})
+        b = judged["population"]["b_diagnostic_only"].values()
+        self.assertEqual(sum(v["target_seats"] for v in b), 28)
+        self.assertEqual(sum(v["restored_seats"] for v in b), 24)
+        lost = t0._lines(out / "b.jsonl")[1]["seats"]
+        self.assertEqual(
+            {tuple(sorted(s)) for s in lost}, {("bot", "category", "seat")}
+        )
         self.assertEqual(
             judged["b_excluded"]["by_reason"], {"replay_decision_alignment_failed": 1}
         )
@@ -437,16 +556,34 @@ class RunTests(unittest.TestCase):
             out = self.stops("s2", "counts of S2", config=config)
         self.assertFalse((out / "b.jsonl").exists())
 
-    def test_select_and_changed_logs_stay_closed(self):
-        entries = json.loads((self.source / "manifest.json").read_text())["games"]
-        raws = t0.Raws(self.source / "raw/games", self.tables)
-        for gid in {g["game_id"] for g in entries} - set(self.train):
-            game = replace(self.tables[0].game, game_id=gid)
-            with self.assertRaisesRegex(Stop, "stays closed"):
-                raws.read(game)
-        game = replace(self.tables[0].game, content_sha256="0" * 64)
-        with self.assertRaises(ValueError):
-            raws.read(game)
+    def test_verification_judges_reasons_itself(self):
+        """Also when a changed record and the result agree with each other."""
+        out, _ = self.go("reasons")
+        found = t0.tables(
+            (self.source / "manifest.json").read_bytes(), self.config.data
+        )
+        for name, change, reason in (
+            ("b", {"unresolved": [["something_new", 1]]}, "unresolved decision that"),
+            ("b", {"reason": "replay_decision_alignment_failed"}, "exclusion"),
+            ("b", {"supported": False}, "exclusion"),
+            ("b", {"supported": False, "reason": "malformed_event"}, "exclusion"),
+            ("a", {"supported": False}, "exclusion"),
+        ):
+            with self.subTest(change):
+                copy = self.root / f"reasons-{len(list(self.root.iterdir()))}"
+                shutil.copytree(out, copy)
+                records = t0._lines(copy / f"{name}.jsonl")
+                records[0] |= change
+                lines = "".join(json.dumps(x, sort_keys=True) + "\n" for x in records)
+                (copy / f"{name}.jsonl").write_text(lines)
+                result = json.loads((copy / "result.json").read_text())
+                result |= t0.derived(copy, found, self.config)
+                result["files"] = {
+                    f"{n}.jsonl": t0._file_digest(copy / f"{n}.jsonl") for n in t0.ARMS
+                }
+                (copy / "result.json").write_text(json.dumps(result))
+                with self.assertRaisesRegex(Stop, reason):
+                    t0.verify(self.source, self.s2, copy, config=self.config)
 
     def test_the_fixed_config_belongs_to_the_real_games_only(self):
         with self.assertRaisesRegex(Stop, "fixed config"):
@@ -459,6 +596,17 @@ class RunTests(unittest.TestCase):
             t0.identities(
                 self.source, self.s2, None, replace(self.config, s2_result="0")
             )
+        aliased = self.root / "aliased"
+        shutil.copytree(self.source, aliased)
+        one = aliased / "raw/games" / f"{self.train[0]}.jsonl.gz"
+        one.unlink()
+        one.symlink_to(self.source / "raw/games" / one.name)
+        with self.assertRaisesRegex(Stop, "is a link"):  # seen before any run
+            t0.identities(aliased, self.s2, None, self.config)
+        linked = self.root / "linked"
+        linked.symlink_to(self.source)
+        with self.assertRaisesRegex(Stop, "missing or a link"):
+            t0.identities(linked, self.s2, None, self.config)
         with self.assertRaises(Stop):  # not inside the fixed memory cgroup
             t0.run(self.source, self.s2, self.root / "free", config=self.config)
         self.assertFalse((self.root / "free").exists())

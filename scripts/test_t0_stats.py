@@ -55,14 +55,17 @@ def arms(per_game, per_decision, games=10):
 class CostTests(unittest.TestCase):
     def test_the_two_parts_and_the_scenarios(self):
         got = st.cost(*arms(2.0, 0.01), RULE)
-        self.assertEqual(got["day_decisions"], 196500)
         for clock, load in (("wall", 0.5), ("cpu", 0.25)):
             c = got["clocks"][clock]
-            self.assertAlmostEqual(c["fits"]["whole"]["per_game"], 2.0)
-            self.assertAlmostEqual(c["fits"]["whole"]["per_decision"], 0.01)
-            low, high = c["day_hours"]["whole"]
-            self.assertAlmostEqual(low * 3600, 492 * (2 + load) + 1965)
-            self.assertAlmostEqual(high * 3600, 1965 * (2 + load) + 1965)
+            for name in ("whole", "even", "odd"):
+                g = c["groups"][name]
+                self.assertEqual(g["day_decisions"], 196500)
+                self.assertAlmostEqual(g["per_game"], 2.0)
+                self.assertAlmostEqual(g["per_decision"], 0.01)
+                self.assertAlmostEqual(g["load_per_game"], load)
+                low, high = g["day_hours"]
+                self.assertAlmostEqual(low * 3600, 492 * (2 + load) + 1965)
+                self.assertAlmostEqual(high * 3600, 1965 * (2 + load) + 1965)
             self.assertAlmostEqual(c["a"]["median"], 3.0)
         self.assertEqual(got["verdict"], st.FAST)
 
@@ -83,7 +86,7 @@ class CostTests(unittest.TestCase):
         for r in b:
             r["materialize"] = {k: v * 3 for k, v in r["materialize"].items()}
         got = st.cost(a, b, RULE)
-        self.assertLess(got["clocks"]["cpu"]["fits"]["whole"]["per_game"], 0)
+        self.assertLess(got["clocks"]["cpu"]["groups"]["whole"]["per_game"], 0)
         self.assertEqual(got["verdict"], st.HOLD)
 
     def test_halves_that_disagree_hold(self):
@@ -92,15 +95,75 @@ class CostTests(unittest.TestCase):
             r["materialize"] = {k: v + 6.0 for k, v in r["materialize"].items()}
         self.assertEqual(st.cost(a, b, RULE)["verdict"], st.HOLD)
 
-    def test_an_excluded_game_is_in_no_difference(self):
-        a, b = arms(2.0, 0.01)
-        whole = st.cost(a, b, RULE)["clocks"]["cpu"]["fits"]["whole"]
-        b[3] = game(3, 0, 999.0, 0.0, seats=b[3]["seats"], supported=False)
+    def upper(self, got, clock="wall"):
+        """The seconds of one game at the end with 1,965 games, per group."""
+        groups = got["clocks"][clock]["groups"]
+        return {k: g["day_hours"][1] * 3600 / 1965 for k, g in groups.items()}
+
+    def test_a_load_that_differs_between_the_halves_holds(self):
+        """The example of the review: 0.3 and 1.3 seconds around 0.8."""
+        a, b = arms(0.1, 0.001)
+        for n, r in enumerate(a):
+            r["load"] = {"wall": 1.1 if n % 2 else 0.1, "cpu": 0.1}
         got = st.cost(a, b, RULE)
+        for name, seconds in {"whole": 0.8, "even": 0.3, "odd": 1.3}.items():
+            self.assertAlmostEqual(self.upper(got)[name], seconds)
+        self.assertFalse(got["clocks"]["wall"]["stable"])
+        self.assertTrue(got["clocks"]["cpu"]["stable"])
+        self.assertEqual(got["verdict"], st.HOLD)
+
+    def test_a_density_that_differs_between_the_halves_holds(self):
+        """f, v and the load are the same everywhere; only decisions per seat differ."""
+        a, b = arms(0.1, 0.01)
+        for n in range(1, 10, 2):
+            a[n] = game(n, 300, 0.1, 0.01, seats=[seat(1)])
+        got = st.cost(a, b, RULE)
+        for g in got["clocks"]["cpu"]["groups"].values():
+            self.assertAlmostEqual(g["per_game"], 0.1)
+            self.assertAlmostEqual(g["per_decision"], 0.01)
+        self.assertAlmostEqual(self.upper(got)["even"], 0.6 + 1.0)
+        self.assertAlmostEqual(self.upper(got)["odd"], 0.6 + 3.0)
+        self.assertEqual(got["verdict"], st.HOLD)
+
+    def test_either_half_at_either_end_can_hold(self):
+        for name in ("even", "odd"):
+            for end in (0, 1):
+                for hours, stable in ((8.0, True), (7.9, False), (12.1, False)):
+                    with self.subTest(name=name, end=end, hours=hours):
+                        groups = {
+                            k: {
+                                "per_game": 1.0,
+                                "per_decision": 1.0,
+                                "day_hours": [10.0, 10.0],
+                            }
+                            for k in ("whole", "even", "odd")
+                        }
+                        groups[name]["day_hours"][end] = hours
+                        self.assertIs(st._stable(groups, RULE), stable)
+
+    def test_an_excluded_game_keeps_its_half_and_its_place_in_a(self):
+        a, b = arms(2.0, 0.01)
+        for n in range(1, 10, 2):  # the odd games are slower, so a shift would show
+            for r in (a[n], b[n]):
+                r["materialize"] = {k: v + 0.1 for k, v in r["materialize"].items()}
+        a[3]["load"] = {"wall": 5.5, "cpu": 0.25}
+        before = st.cost(a, b, RULE)
+        excluded = game(3, 0, 999.0, 0.0, seats=b[3]["seats"], supported=False)
+        got = st.cost(a, [*b[:3], excluded, *b[4:]], RULE)
         self.assertEqual(got["games"], {"all": 10, "both_arms": 9})
-        fit = got["clocks"]["cpu"]["fits"]["whole"]
-        for name, value in whole.items():
-            self.assertAlmostEqual(fit[name], value)
+        old, new = (x["clocks"]["wall"]["groups"] for x in (before, got))
+        self.assertEqual(new["even"], old["even"])
+        self.assertAlmostEqual(new["odd"]["per_game"], 2.1)
+        self.assertAlmostEqual(new["odd"]["per_decision"], 0.01)
+        # Its reading was measured in A and stays: (4 * 0.5 + 5.5) / 5.
+        self.assertAlmostEqual(new["odd"]["load_per_game"], 1.5)
+
+    def test_a_group_without_a_restored_game_holds(self):
+        a, b = arms(2.0, 0.01, games=3)
+        b[1] = game(1, 0, 1.0, 0.0, seats=b[1]["seats"], supported=False)
+        got = st.cost(a, b, RULE)
+        self.assertIsNone(got["clocks"]["cpu"]["groups"]["odd"])
+        self.assertEqual(got["verdict"], st.HOLD)
 
     def test_nearest_rank(self):
         spread = st._spread(list(range(1, 141)))
@@ -171,7 +234,8 @@ class SupportTests(unittest.TestCase):
 class JudgeTests(unittest.TestCase):
     def test_exclusions_are_said_with_both_denominators(self):
         a, b = arms(2.0, 0.01)
-        b[0] = {**b[0], "supported": False, "reason": "r"}
+        bare = [{k: s[k] for k in ("seat", "bot", "category")} for s in b[0]["seats"]]
+        b[0] = {**b[0], "supported": False, "reason": "r", "seats": bare}
         b[1]["unresolved"] = [["u", 2]]
         got = st.judge(a, b, {"g0", "g1"}, TEACHERS, RULE)
         self.assertEqual(
@@ -188,7 +252,15 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(
             got["passes"], {"explicit": 10, "confirmed_by_replay": 20, "ambiguous": 0}
         )
-        self.assertEqual(got["population"]["b_diagnostic_only"][st.OTHER]["seats"], 30)
+        self.assertEqual(
+            got["population"]["b_diagnostic_only"][st.OTHER],
+            {
+                "target_seats": 30,
+                "restored_seats": 27,
+                "bots": 1,
+                "decisions_of_restored": 27 * 105,
+            },
+        )
 
 
 if __name__ == "__main__":
