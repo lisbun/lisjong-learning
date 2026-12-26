@@ -68,6 +68,8 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [lisjong-project #155](https://github.com/lisbun/lisjong-project/issues/155) のT0、[全席復元の費用と行動ごとの成立性の計測](docs/t0-restore-cost.md)は、同じ環境（Arenaの `tests` もPYTHONPATHに加える）で `python -B -m unittest -v scripts.test_t0_inventory scripts.test_t0_stats scripts.test_t0_restore scripts.test_t0_launch` で試験する。実牌譜の計測は、固定した実行票と個別承認があるまで行わない。
 
+[Issue #32](https://github.com/lisbun/lisjong-learning/issues/32)（同じ計画のT1段階B）の[Miai Bの手を小さなNNに教える部品](docs/t1b-teacher-b.md)は、[requirements-torch.txt](requirements-torch.txt) のPyTorch CPU版を加え、`cargo build --release --locked` の後に、同じPYTHONPATHで `python -B -m unittest scripts.test_t1b_rules scripts.test_t1b_fit scripts.test_t1b_run scripts.test_t1b_launch` で試験する。**実牌譜の読込、本物の教師への問い合わせ、本計算は、固定した実行票と個別承認があるまで行わない。**
+
 ## 変更の検査
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。
