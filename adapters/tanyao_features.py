@@ -18,7 +18,6 @@ inference requests share `request_v4`, so columns, scales, order and legal set a
 
 from fractions import Fraction
 
-from lisjong.hand_evaluation import calculate_restricted_standard_shanten
 from lisjong.policy_contract import (
     DecisionContext,
     DiscardAction,
@@ -42,6 +41,9 @@ SIMPLES = frozenset(
 
 def tanyao_distances(d: DecisionContext) -> dict[int, int]:
     """t of every legal discard of a closed 14-tile turn, by action ID. Fails closed."""
+    # Only here, so that S2's other parts also load with a lisjong before #400.
+    from lisjong.hand_evaluation import calculate_restricted_standard_shanten
+
     own = d.input.own_hand
     if (
         own.drawn_tile is None

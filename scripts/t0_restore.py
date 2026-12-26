@@ -161,8 +161,8 @@ class Raws:
             return require_content(game, handle.read())
 
 
-def tables(parent: bytes, plan: data.DataPlan) -> list[Table]:
-    """The TRAIN games of S2 in its order, with all four bots of each."""
+def tables(parent: bytes, plan: data.DataPlan, split: str = data.TRAIN) -> list[Table]:
+    """The games of one split of S2 in its order, with all four bots of each."""
     manifest = data.convert_manifest(parent, plan)
     raw = {
         g["game_id"]: g["seats"]
@@ -171,7 +171,7 @@ def tables(parent: bytes, plan: data.DataPlan) -> list[Table]:
     known = {bot for bot, _ in plan.teachers}
     out = []
     for entry in manifest["games"]:
-        if entry["split"] != data.TRAIN:
+        if entry["split"] != split:
             continue
         game = data.game_of(entry)
         by_seat = {s["seat"]: s["bot_id"] for s in raw[game.game_id]}
