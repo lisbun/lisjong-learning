@@ -1,5 +1,6 @@
 mod batch;
 mod discard;
+mod neural;
 
 use batch::Kind;
 use discard::{Decision, Format, Model, V1, V2};
@@ -251,10 +252,11 @@ fn main() -> io::Result<()> {
             check_fit(&model, input, expected, io::stdout().lock())
         }
         [cmd] if cmd == "score" => score(input, io::stdout().lock()),
+        [cmd] if cmd == "score-neural" => neural::serve(input, io::stdout().lock()),
         [cmd] if cmd == "features" => features(input, io::stdout().lock()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | fit-batch-local NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic-v2 NEW_MODEL_PATH ROW_COUNT | (a fit-batch command) newton-polish-v1 | check-fit MODEL_PATH ROW_COUNT | score | features",
+            "usage: lisjong-learning fit NEW_MODEL_PATH ROW_COUNT | fit-v2 NEW_MODEL_PATH ROW_COUNT | fit-batch-local NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic NEW_MODEL_PATH ROW_COUNT | fit-batch-semantic-v2 NEW_MODEL_PATH ROW_COUNT | (a fit-batch command) newton-polish-v1 | check-fit MODEL_PATH ROW_COUNT | score | features | score-neural",
         )),
     }
 }
