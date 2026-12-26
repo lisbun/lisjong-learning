@@ -13,6 +13,9 @@ runs. Eight real hours from the first look at the clock cover everything; `ask-r
 `learn` and `select` start only if 1.2 times the rest still fits. Time and size are
 judged again after the last collection and once more after the last record.
 
+`launch.json` alone says how it ended. It says UNCONFIRMED until the last look at the
+size and then at the clock is over; PASS replaces it in one rename, the last thing done.
+
 What `learn` froze is remembered here, outside the output, and given to `select` and
 `verify`. The evidence directory is the latch: a launch happens once, the first failure
 is a STOP, and nothing is retried. Linux with a systemd user manager.
@@ -46,6 +49,9 @@ INSIDE = "LISJONG_T1B_LAUNCHER"  # set once the launcher has moved into its scop
 SIZE_TICK = 2.0  # seconds between two looks at the size of the output
 STOP_MARGIN = 60.0  # of the eight hours, for a stop and the last record
 DEADLINE = LIMITS.seconds - STOP_MARGIN
+# The rename that publishes PASS cannot be timed by the record it publishes. It has these
+# last seconds of the eight hours for itself.
+CONFIRM_DEADLINE = LIMITS.seconds - 10.0
 
 
 class LaunchStop(RuntimeError):
@@ -238,6 +244,44 @@ def plan_of(args) -> tp.Plan:
     return tp.Plan(**saved)
 
 
+def publish(path: Path, document: dict, last_look=lambda _encoded: None) -> None:
+    """Replace the record in one step, once its bytes are on the disk.
+
+    `last_look` runs just before the rename and may raise. The rename is the end: if a
+    crash of the machine loses it, the older record is back, which is never a PASS.
+    """
+    encoded = json.dumps(document, indent=2, sort_keys=True).encode() + b"\n"
+    waiting = path.with_name(path.name + ".unconfirmed")
+    last_look(encoded)
+    with open(waiting, "wb") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    last_look(b"")  # these bytes are now part of what is stored
+    os.replace(waiting, path)
+
+
+def confirm(args, logs: Path, origin: dict, document: dict) -> dict:
+    """The last look at size and time, and PASS only if nothing is left to doubt."""
+    path = logs / "launch.json"
+    publish(path, {**document, "status": "UNCONFIRMED"})
+    done = {**document, "status": "PASS", "stage": "done"}
+
+    def last_look(encoded: bytes) -> None:
+        # The clock comes after the size: looking at the files takes time as well.
+        size, end = stored(args.out, logs), sl.spent(origin)
+        document.update(stored=size, raw_seconds=end)
+        if not fits(size, len(encoded)):
+            raise LaunchStop("record: too much output")
+        if not sl.before(CONFIRM_DEADLINE, end):
+            raise LaunchStop("record: the time is over")
+
+    last_look(b"")
+    done |= {k: document[k] for k in ("stored", "raw_seconds")}
+    publish(path, done, last_look)
+    return done
+
+
 def launch(args, logs: Path, owner: str | None = None) -> dict:
     logs.mkdir(parents=True)
     origin, plan = sl.clocks(), plan_of(args)
@@ -272,27 +316,19 @@ def launch(args, logs: Path, owner: str | None = None) -> dict:
                 raise LaunchStop(step)
             records[step] = entry["record"] = json.loads(path.read_bytes())
             # Everything of the step is collected: only now is its time and size known.
-            entry["ended"], entry["stored"] = sl.spent(origin), stored(args.out, logs)
+            entry["stored"] = stored(args.out, logs)
+            entry["ended"] = sl.spent(origin)  # after the size, which takes time too
             if not sl.before(DEADLINE, entry["ended"]):
                 raise LaunchStop(f"the time is over after {step}")
             if not fits(entry["stored"], LIMITS.record_bytes):
                 raise LaunchStop(f"too much output after {step}")
-        document |= {"status": "PASS", "stage": "done"}
+        document |= {"stage": "record", "launcher": own_limits()}
+        return confirm(args, logs, origin, document)
     except BaseException as error:
-        document["error"] = repr(error)
-        raise
-    finally:
-        document["launcher"] = own_limits()
+        document |= {"status": "STOP", "error": repr(error), "launcher": own_limits()}
         document["raw_seconds"] = sl.spent(origin)
-        sl.save(logs / "launch.json", document)
-    # The last record is on the disk; it counts as well.
-    end, size = sl.spent(origin), stored(args.out, logs)
-    if not sl.before(LIMITS.seconds, end) or not fits(size):
-        document |= {"status": "STOP", "stage": "record", "raw_seconds": end}
-        document["stored"] = size
-        sl.save(logs / "launch.json", document, "w")
-        raise LaunchStop("record")
-    return document
+        publish(logs / "launch.json", document)
+        raise
 
 
 def parse(argv):

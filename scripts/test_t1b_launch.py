@@ -6,6 +6,7 @@ PYTHONPATH=<arena>/tests python -m unittest scripts.test_t1b_launch
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,6 +188,89 @@ class LaunchTest(unittest.TestCase):
         with patch.object(sl, "spent", spent):
             with self.assertRaisesRegex(tl.LaunchStop, "record"):
                 self.launch(self.commands())
+        self.assertEqual(self.saved()["status"], "STOP")
+
+    def _during(self, act, call: int):
+        """`stored` that does `act` in its n-th look after the last step."""
+        looks = []
+
+        def stored(out, logs):
+            if (logs / "launch.json").exists():
+                looks.append(self.saved()["status"])
+                if len(looks) == call:
+                    act()
+            return 1000
+
+        return stored, looks
+
+    def test_time_that_passes_during_the_last_looks_counts(self):
+        real, late = sl.spent, []
+
+        def spent(origin):
+            return tl.LIMITS.seconds + 1 if late else real(origin)
+
+        for call in (1, 2, 3):
+            late.clear()
+            self.logs = self.home / f"evidence/time-{call}"
+            shutil.rmtree(self.out, ignore_errors=True)
+            stored, looks = self._during(lambda: late.append(1), call)
+            with self.subTest(call=call), patch.object(sl, "spent", spent):
+                with self.assertRaisesRegex(tl.LaunchStop, "time is over"):
+                    self.launch(self.commands(), stored=stored)
+                self.assertEqual(self.saved()["status"], "STOP")
+                # Until its end nothing on the disk called it a success.
+                self.assertEqual(looks, ["UNCONFIRMED"] * call)
+
+    def test_an_interrupt_during_the_last_looks_leaves_no_success(self):
+        def interrupt():
+            raise KeyboardInterrupt
+
+        for call in (1, 2, 3):
+            self.logs = self.home / f"evidence/interrupt-{call}"
+            shutil.rmtree(self.out, ignore_errors=True)
+            stored, _ = self._during(interrupt, call)
+            with self.subTest(call=call), self.assertRaises(KeyboardInterrupt):
+                self.launch(self.commands(), stored=stored)
+            self.assertEqual(self.saved()["status"], "STOP")
+            self.assertEqual([p.name for p in self.logs.glob("*.unconfirmed")], [])
+
+    def test_a_record_that_cannot_be_published_is_no_success(self):
+        real = os.replace
+
+        def only_the_first(source, target):
+            if Path(target).exists():
+                raise OSError("no")
+            real(source, target)
+
+        with patch.object(os, "replace", only_the_first), self.assertRaises(OSError):
+            self.launch(self.commands())
+        self.assertEqual(self.saved()["status"], "UNCONFIRMED")
+
+    def test_a_look_at_the_size_can_use_up_the_time_of_the_last_step(self):
+        real, late = sl.spent, []
+
+        def stored(out, _logs):
+            if (out / "step-verify.json").exists():
+                late.append(1)
+            return 1000
+
+        def spent(origin):
+            return tl.DEADLINE if late else real(origin)
+
+        with patch.object(sl, "spent", spent):
+            with self.assertRaisesRegex(tl.LaunchStop, "over after verify"):
+                self.launch(self.commands(), stored=stored)
+        self.assertEqual(self.saved()["status"], "STOP")
+
+    def test_the_final_record_itself_has_to_fit(self):
+        """Room for the first record but not for the bytes of the one that says PASS."""
+
+        def stored(_out, logs):
+            whole = (logs / "launch.json").exists()
+            return tl.LIMITS.output_bytes - (100 if whole else tl.LIMITS.record_bytes)
+
+        with self.assertRaisesRegex(tl.LaunchStop, "record: too much output"):
+            self.launch(self.commands(), stored=stored)
         self.assertEqual(self.saved()["status"], "STOP")
 
     def test_a_step_ends_with_its_launcher(self):
