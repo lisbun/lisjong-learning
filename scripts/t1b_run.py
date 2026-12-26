@@ -17,7 +17,7 @@ import platform
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
@@ -66,6 +66,8 @@ class Run:
     worker: Path
     out: Path
     pins: Pins
+    # What `learn` froze, as the launcher kept it. Only `select` and `verify` need it.
+    frozen: str | None = None
     config: td.Config = td.CONFIG
     # The fixture's teacher: a function that takes a script. None is the real sandbox.
     launch: object = None
@@ -160,12 +162,11 @@ def identities(run: Run) -> dict:
 
 
 def memory(run: Run) -> dict:
-    """The scope of this step and four teachers together stay inside the limit."""
+    """The launcher, this step and four teachers together stay inside the limit."""
     limits = run.config.limits
-    teachers = limits.workers * run.teacher().limits.memory_bytes
 
     class Here:
-        cgroup_memory_bytes = limits.memory_bytes - teachers
+        cgroup_memory_bytes = limits.step_bytes(run.teacher().limits.memory_bytes)
         cgroup_swap_bytes = 0
 
     return own_cgroup(Here)
@@ -243,7 +244,29 @@ def ask(run: Run, tables, raws, twice) -> dict:
     found = asker.tables(scripts, twice)
     if run.launch is None and teacher_units(os.getpid()):
         raise Stop("a teacher is still there")
-    return found
+    games = [t.game.game_id for t in tables]
+    return found | {"files": td.answers_digest(run.answers, games)}
+
+
+def asked_tables(run: Run) -> dict[str, list[str]]:
+    """The games that each asking step has to have asked."""
+    train = [t.game.game_id for t in run.tables()]
+    first = tp.first_tables(train, run.config.plan.first_tables)
+    return {
+        "ask-first": first,
+        "ask-rest": [g for g in train if g not in first],
+        "select": [t.game.game_id for t in run.tables(s2_data.SELECT)],
+    }
+
+
+def same_answers(run: Run, *steps: str) -> None:
+    """The answers of these steps are the bytes that the steps recorded."""
+    games = asked_tables(run)
+    for name in steps:
+        record = run.record(name)
+        record = record["asked"] if name == "select" else record
+        if td.answers_digest(run.answers, games[name]) != record["files"]:
+            raise Stop("an answer changed after it was saved")
 
 
 def _ask_train(run: Run, first: bool) -> dict:
@@ -332,6 +355,18 @@ def best_epoch(curves: list[list[float]]) -> tuple[int, float]:
     return means.index(least) + 1, least
 
 
+def decided(curves: dict[str, list[float]], plan) -> tuple[dict[str, int], int]:
+    """The epochs of every size and width, and the width, from the curves alone."""
+    best = {
+        (n, w): best_epoch([curves[tp.model_name(n, w, i)] for i in tp.INITS])
+        for n in (plan.tables, plan.half_tables)
+        for w in plan.widths
+    }
+    # The width of the smaller loss with every table; the narrow one of a tie.
+    width = min(plan.widths, key=lambda w: (best[plan.tables, w][1], w))
+    return {f"{n}-{w}": epoch for (n, w), (epoch, _) in best.items()}, width
+
+
 def write_heads(run: Run, tables, identity: str, scope) -> dict[str, int]:
     """The training files, table by table in the order of the split."""
     folder, counts = run.out / "train", dict.fromkeys(scope.heads, 0)
@@ -353,6 +388,7 @@ def write_heads(run: Run, tables, identity: str, scope) -> dict[str, int]:
 def learn(run: Run) -> dict:
     plan, train = run.config.plan, run.tables()
     identity = _json_digest(run.teacher().to_document())
+    same_answers(run, "ask-first", "ask-rest")
     decisions, unresolved = [], 0
     for found, missed in pool(run, _families, ((run, t, identity) for t in train)):
         decisions += found
@@ -396,8 +432,15 @@ def learn(run: Run) -> dict:
             strict=True,
         )
     )
-    epochs = {c: best_epoch([curves[(*c, i)] for i in tp.INITS]) for c in choices}
-    refits = [(run, h, sets[n][0], (), w, i, epochs[h, n, w][0]) for h, n, w, i in keys]
+    named = {name: {} for name in scope.heads}
+    for (name, n, w, i), curve in curves.items():
+        named[name][tp.model_name(n, w, i)] = curve
+    epochs, widths = {}, {}
+    for name in scope.heads:
+        epochs[name], widths[name] = decided(named[name], plan)
+    refits = [
+        (run, h, sets[n][0], (), w, i, epochs[h][f"{n}-{w}"]) for h, n, w, i in keys
+    ]
     models = {name: {} for name in scope.heads}
     folder = run.out / "models"
     folder.mkdir()
@@ -423,62 +466,87 @@ def learn(run: Run) -> dict:
     heads = {
         name: {
             "decisions": counts[name],
-            # The width of the smaller loss with every table; the narrow one of a tie.
-            "width": min(
-                plan.widths, key=lambda w: (epochs[name, plan.tables, w][1], w)
-            ),
-            "epochs": {
-                f"{n}-{w}": epochs[name, n, w][0] for n in sets for w in plan.widths
-            },
-            "curves": {
-                tp.model_name(n, w, i): curves[name, n, w, i]
-                for n in sets
-                for w in plan.widths
-                for i in tp.INITS
-            },
+            "width": widths[name],
+            "epochs": epochs[name],
+            "curves": named[name],
             "linear": solved[name],
             "models": models[name],
         }
         for name in scope.heads
     }
-    td.create_json(
-        run.out / FROZEN,
-        {
-            "schema": SCHEMA,
-            "config": run.config.digest(),
-            "teacher": identity,
-            "kept": scope.kept,
-            "heads": heads,
-        },
-    )
-    return {"decisions": counts, "unresolved": unresolved, "rust_difference": gap}
+    document = {
+        "schema": SCHEMA,
+        "config": run.config.digest(),
+        "teacher": identity,
+        "kept": scope.kept,
+        "heads": heads,
+    }
+    encoded = json.dumps(document, sort_keys=True).encode()
+    td.create(run.out / FROZEN, encoded)
+    digest = sha256(encoded).hexdigest()
+    frozen(replace(run, frozen=digest))
+    return {
+        "decisions": counts,
+        "unresolved": unresolved,
+        "rust_difference": gap,
+        "frozen": digest,
+    }
 
 
 # -- SELECT ----------------------------------------------------------------------------
 
 
 def frozen(run: Run) -> dict:
-    """The frozen scope and models, unchanged. Without them SELECT stays closed."""
-    path = run.out / FROZEN
-    if not path.is_file():
-        raise Stop("the models are not frozen; SELECT stays closed")
-    found = td.load_json(path)
+    """What `learn` froze, byte for byte as the launcher remembers it, and whole.
+
+    Everything after `learn` goes through here: without it SELECT stays closed.
+    """
+    if run.frozen is None:
+        raise Stop("nobody says what was frozen; SELECT stays closed")
+    try:
+        encoded = (run.out / FROZEN).read_bytes()
+    except FileNotFoundError:
+        raise Stop("the models are not frozen; SELECT stays closed") from None
+    if sha256(encoded).hexdigest() != run.frozen:
+        raise Stop("the frozen record is not the one that learn left")
+    found, plan = json.loads(encoded), run.config.plan
     if (found["schema"], found["config"]) != (SCHEMA, run.config.digest()):
         raise Stop("frozen under another config")
-    names = {*tp.model_names(run.config.plan), tp.LINEAR}
+    if found["teacher"] != _json_digest(run.teacher().to_document()):
+        raise Stop("frozen with another teacher")
+    kept = tuple(found["kept"])
+    heads = ts.Scope(kept, ()).heads
+    if kept != tuple(f for f in ts.FAMILIES if f in kept) or KANS & set(kept):
+        raise Stop("the frozen scope is not one of the rules")
+    if not heads or set(found["heads"]) != set(heads):
+        raise Stop("the frozen networks are not those of the scope")
+    names = set(tp.model_names(plan))
     for head, record in found["heads"].items():
-        if set(record["models"]) != names:
+        if (
+            set(record["models"]) != {*names, tp.LINEAR}
+            or set(record["curves"]) != names
+        ):
             raise Stop("a model is missing")
-        for name, digest in record["models"].items():
-            if _file_digest(run.out / "models" / head / name) != digest:
-                raise Stop("a model changed after it was frozen")
+        if any(len(curve) != plan.epochs for curve in record["curves"].values()):
+            raise Stop("a curve is not whole")
+        if (record["epochs"], record["width"]) != decided(record["curves"], plan):
+            raise Stop("the width or an epoch does not follow from the curves")
+        for name in record["models"]:
+            model_bytes(run, found, head, name)
     return found
+
+
+def model_bytes(run: Run, found: dict, head: str, name: str) -> bytes:
+    data = (run.out / "models" / head / name).read_bytes()
+    if sha256(data).hexdigest() != found["heads"][head]["models"][name]:
+        raise Stop("a model changed after it was frozen")
+    return data
 
 
 def open_select(run: Run) -> dict:
     """The only way to the logs of SELECT. The mark is on the disk before it returns."""
     found = frozen(run)
-    mark = {"frozen": _file_digest(run.out / FROZEN), "process": os.getpid()}
+    mark = {"frozen": run.frozen, "process": os.getpid()}
     try:
         td.create_json(run.out / OPENED, mark)
     except FileExistsError:
@@ -486,10 +554,17 @@ def open_select(run: Run) -> dict:
     return found
 
 
+def opened(run: Run) -> dict:
+    """The mark, which names the same frozen record."""
+    mark = td.load_json(run.out / OPENED)
+    if run.frozen is None or mark["frozen"] != run.frozen:
+        raise Stop("SELECT was opened for other models")
+    return mark
+
+
 def select_raws(run: Run, tables) -> t0.Raws:
     """In this process, or in one it started, after `open_select`."""
-    mark = td.load_json(run.out / OPENED)
-    if mark["process"] not in (os.getpid(), os.getppid()):
+    if opened(run)["process"] not in (os.getpid(), os.getppid()):
         raise Stop("SELECT was opened by another run")
     return run.raws(tables)
 
@@ -502,9 +577,10 @@ def _restore_select(job) -> dict:
 
 def _score(job) -> tuple[list[dict], float]:
     """Every model and the parent on one table; PyTorch and Rust must agree."""
-    run, table, identity, scope = job
+    run, table, fixed = job
+    scope = ts.Scope(tuple(fixed["kept"]), ())
     with select_raws(run, [table]) as raws:
-        found, _ = td.taught(table, raws, run.answers, identity)
+        found, _ = td.taught(table, raws, run.answers, fixed["teacher"])
     policy = create_placement_aware_speed_call()
     by_head: dict[str, list] = {name: [] for name in scope.heads}
     for item, encoded in td.encoded(found, scope):
@@ -519,7 +595,7 @@ def _score(job) -> tuple[list[dict], float]:
         ]
         asked = [fit.Scored(e.ids, e.shared, e.rows) for _, e in pairs]
         for model in (*tp.model_names(run.config.plan), tp.LINEAR):
-            data = (run.out / "models" / name / model).read_bytes()
+            data = model_bytes(run, fixed, name, model)
             scores = fit.score(fit.from_bytes(data), asked)
             if model != tp.LINEAR:
                 gap = max(gap, fit.same_in_rust(run.worker, data, asked, scores))
@@ -548,14 +624,13 @@ def select(run: Run) -> dict:
         asked = ask(run, tables, raws, set())
     if asked["seats"] != tp.SEATS * len(tables):
         raise Stop("not every seat was asked")
-    scope = ts.Scope(tuple(found["kept"]), ())
-    jobs = [(run, t, found["teacher"], scope) for t in tables]
+    jobs = [(run, t, found) for t in tables]
     lines, gap = [], 0.0
     for rows, largest in pool(run, _score, jobs):
         lines += [json.dumps(r, sort_keys=True).encode() + b"\n" for r in rows]
         gap = max(gap, largest)
     td.create(run.out / "scores.jsonl.gz", gzip.compress(b"".join(lines), 6, mtime=0))
-    td.create_json(run.out / "result.json", judge(run, found))
+    td.create_json(run.out / "result.json", judge(run, frozen(run)))
     return {
         "asked": asked,
         **totals,
@@ -566,6 +641,7 @@ def select(run: Run) -> dict:
 
 def judge(run: Run, found: dict) -> dict:
     """The verdicts, from the saved decisions alone."""
+    mark = opened(run)
     with gzip.open(run.out / "scores.jsonl.gz") as handle:
         decisions = [json.loads(line) for line in handle]
     tables = [t.game.game_id for t in run.tables(s2_data.SELECT)]
@@ -574,7 +650,7 @@ def judge(run: Run, found: dict) -> dict:
     return {
         "schema": SCHEMA,
         "config": run.config.digest(),
-        "frozen": _file_digest(run.out / FROZEN),
+        "frozen": mark["frozen"],
         "scores": _file_digest(run.out / "scores.jsonl.gz"),
         "heads": heads,
         "stage_c": [name for name, h in heads.items() if h["enters_stage_c"]],
@@ -601,13 +677,20 @@ def verify(run: Run) -> dict:
                 or answer["chosen"] != d["teacher"]
             ):
                 raise Stop("a scored decision differs from the saved answer")
-    lines = 0
-    for path in sorted(run.answers.glob("*.json")):
-        text = gzip.decompress(path.with_suffix(".lines.gz").read_bytes())
-        lines += 1
-        if sha256(text).hexdigest() != td.load_json(path)["transcript_sha256"]:
-            raise Stop("a transcript differs from its answers")
-    return {"result": sha256(encoded).hexdigest(), "seats": lines}
+    # Every seat that had to be asked, not only those with a scored decision.
+    games = [g for part in asked_tables(run).values() for g in part]
+    files = td.answer_files(run.answers, games)
+    if {p.name for p in run.answers.iterdir()} != {p.name for p in files}:
+        raise Stop("the answers are not those of every seat")
+    same_answers(run, "ask-first", "ask-rest", "select")
+    for gid in games:
+        for seat in range(tp.SEATS):
+            td._saved(run.answers, gid, seat, found["teacher"])
+            path = td.answer_path(run.answers, gid, seat)
+            text = gzip.decompress(path.with_suffix(".lines.gz").read_bytes())
+            if sha256(text).hexdigest() != td.load_json(path)["transcript_sha256"]:
+                raise Stop("a transcript differs from its answers")
+    return {"result": sha256(encoded).hexdigest(), "seats": tp.SEATS * len(games)}
 
 
 # -- one step --------------------------------------------------------------------------
@@ -643,7 +726,7 @@ def step(run: Run, name: str) -> dict:
         "verify": verify,
     }[name](run)
     size = output_bytes(run.out)
-    if size > run.config.limits.output_bytes:
+    if size + run.config.limits.record_bytes > run.config.limits.output_bytes:
         raise Stop("too much output")
     record = {
         **found,
@@ -662,6 +745,7 @@ def parser() -> argparse.ArgumentParser:
         p.add_argument(name, type=Path)
     for pin in ("learning", "arena", "lisjong", "bot", "worker"):
         p.add_argument(f"--{pin}-pin", required=True)
+    p.add_argument("--frozen-pin", help="for select and verify: the record of learn")
     return p
 
 
@@ -678,6 +762,7 @@ def main(argv=None) -> int:
         args.worker.resolve(),
         args.out.resolve(),
         pins,
+        args.frozen_pin,
     )
     print(json.dumps(step(run, args.step)))
     return 0

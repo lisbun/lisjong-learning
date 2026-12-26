@@ -5,11 +5,16 @@
     python -B -m scripts.t1b_launch rehearse HOME --fixture ROOT     (synthetic games)
 
 HOME holds the checkouts `learning` and `arena`, a `venv`, and gets `out` and `evidence`.
-Every step is one systemd scope of the user: 8 GiB without swap for Python and Rust, and
-at most four teachers of 1 GiB each in their own services, bound to that scope. So
-everything together stays inside 12 GiB. Eight real hours from the first look at the
-clock cover everything; `ask-rest`, `learn` and `select` start only if 1.2 times the rest
-still fits. The evidence directory is the latch: a launch happens once, the first failure
+Everything together stays inside 12 GiB without swap: this launcher moves itself into a
+scope of 256 MiB, every step is one scope of 7,936 MiB for Python and Rust, bound to the
+launcher's, and at most four teachers of 1 GiB each run in their own services, bound to
+the scope of their step. The output and the evidence share 20 GB, watched while a step
+runs. Eight real hours from the first look at the clock cover everything; `ask-rest`,
+`learn` and `select` start only if 1.2 times the rest still fits. Time and size are
+judged again after the last collection and once more after the last record.
+
+What `learn` froze is remembered here, outside the output, and given to `select` and
+`verify`. The evidence directory is the latch: a launch happens once, the first failure
 is a STOP, and nothing is retried. Linux with a systemd user manager.
 """
 
@@ -24,18 +29,21 @@ import sys
 import time
 from pathlib import Path
 
-from lisjong_arena.miai_teacher.sandbox import teacher_units
+from lisjong_arena.miai_teacher.sandbox import own_scope, teacher_units
 
 from scripts import s2_launch as sl
 from scripts import t1b_plan as tp
 
 STEPS = ("check", "restore", "ask-first", "ask-rest", "learn", "select", "verify")
 GATED = ("ask-rest", "learn", "select")
+AFTER_LEARN = ("select", "verify")
 PINS = ("learning", "arena", "lisjong", "bot", "worker")
 INPUTS = ("source", "s2_result", "t0_records", "bot")
 LIMITS = tp.Limits()
 TEACHER_BYTES = 1 << 30
-SCOPE_BYTES = LIMITS.memory_bytes - LIMITS.workers * TEACHER_BYTES
+SCOPE_BYTES = LIMITS.step_bytes(TEACHER_BYTES)
+INSIDE = "LISJONG_T1B_LAUNCHER"  # set once the launcher has moved into its scope
+SIZE_TICK = 2.0  # seconds between two looks at the size of the output
 STOP_MARGIN = 60.0  # of the eight hours, for a stop and the last record
 DEADLINE = LIMITS.seconds - STOP_MARGIN
 
@@ -44,21 +52,67 @@ class LaunchStop(RuntimeError):
     """The launch is over. Nothing is retried."""
 
 
-def scope_command(unit: str, seconds: float, command: list) -> list[str]:
+def own_limits() -> dict[str, str | None]:
+    """The limits of the group that this process is in."""
+    group = (sl.read("/proc/self/cgroup") or "").removeprefix("0::")
+    names = ("memory.max", "memory.swap.max", "memory.peak")
+    return {n: sl.read(f"{sl.CGROUPS}{group}/{n}") for n in names}
+
+
+def confined() -> bool:
+    found = own_limits()
+    limits = str(LIMITS.launcher_bytes), "0"
+    return (found["memory.max"], found["memory.swap.max"]) == limits
+
+
+def move_inside(argv: list[str]) -> None:
+    """Start again as the only process of a limited scope. Does not return."""
+    command = ["systemd-run", "--user", "--scope", "--quiet", "--collect"]
+    command += [f"--unit=lisjong-t1b-{os.getpid()}-launcher"]
+    command += ["-p", f"MemoryMax={LIMITS.launcher_bytes}", "-p", "MemorySwapMax=0"]
+    command += ["--", sys.executable, "-B", "-m", "scripts.t1b_launch", *argv]
+    os.execvpe(command[0], command, {**os.environ, INSIDE: "1"})
+
+
+def stored(out: Path, logs: Path) -> int | None:
+    """The bytes of the output and the evidence, or None when they cannot be read."""
+    try:
+        return sl.output_bytes(out) + sl.output_bytes(logs)
+    except OSError:
+        return None
+
+
+def fits(size: int | None, spare: int = 0) -> bool:
+    return size is not None and size + spare <= LIMITS.output_bytes
+
+
+def scope_command(
+    unit: str, seconds: float, command: list, owner: str | None = None
+) -> list[str]:
+    """`owner` is the scope of the launcher: without it the step must not go on."""
     settings = {
         "MemoryMax": SCOPE_BYTES,
         "MemorySwapMax": 0,
         "OOMPolicy": "kill",
+        **({} if owner is None else {"BindsTo": owner, "After": owner}),
         # A second line only: systemd's clock can lag behind real time under WSL2.
         "RuntimeMaxSec": int(seconds) + 30,
     }
-    argv = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}"]
+    argv = [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--unit={unit}",
+    ]
     argv += [x for k, v in settings.items() for x in ("-p", f"{k}={v}")]
     return [*argv, "--", *map(str, command)]
 
 
-def run_scope(unit: str, command: list, directory, logs: Path, name, origin, deadline):
+def run_scope(args, step: str, command: list, logs: Path, origin, owner=None):
     """One step in its own scope: (exit code, record of the watch)."""
+    unit, deadline = f"lisjong-t1b-{os.getpid()}-{step}", DEADLINE
     scope, client = f"{unit}.scope", {"process": None}
 
     def running() -> bool:
@@ -82,21 +136,26 @@ def run_scope(unit: str, command: list, directory, logs: Path, name, origin, dea
     environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONWARNINGS": ""}
     try:
         with (
-            open(logs / f"{name}.out", "xb") as out,
-            open(logs / f"{name}.err", "xb") as err,
+            open(logs / f"{step}.out", "xb") as out,
+            open(logs / f"{step}.err", "xb") as err,
         ):
             if watch.reason is None:
                 client["process"] = subprocess.Popen(
-                    scope_command(unit, left, command),
+                    scope_command(unit, left, command, owner),
                     stdin=subprocess.DEVNULL,
                     stdout=out,
                     stderr=err,
-                    cwd=directory,
+                    cwd=args.home / "learning",
                     env=environment,
                     start_new_session=True,
                 )
+            looked = time.monotonic()
             while running():
                 watch.check()
+                if time.monotonic() - looked >= SIZE_TICK:
+                    if not fits(stored(args.out, logs), LIMITS.record_bytes):
+                        watch.latch("too much output")
+                    looked = time.monotonic()
                 time.sleep(0.2)
     except BaseException:
         for number in sl.SIGNALS:
@@ -155,6 +214,7 @@ def preflight(args) -> dict[str, bool]:
         >= 2 * LIMITS.output_bytes,
         "enough memory": os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         > LIMITS.memory_bytes,
+        "the launcher is limited": confined() or args.command == "check",
         "no teacher is running": not teacher_units(),
         "output is new": not args.out.exists(),
         "output is outside Git": not any(
@@ -178,7 +238,7 @@ def plan_of(args) -> tp.Plan:
     return tp.Plan(**saved)
 
 
-def launch(args, logs: Path) -> dict:
+def launch(args, logs: Path, owner: str | None = None) -> dict:
     logs.mkdir(parents=True)
     origin, plan = sl.clocks(), plan_of(args)
     document = {"status": "STOP", "stage": "preflight", "steps": {}}
@@ -190,17 +250,17 @@ def launch(args, logs: Path) -> dict:
         for step, command in commands(args).items():
             document["stage"] = step
             entry = document["steps"][step] = {"used": sl.spent(origin)}
+            if not sl.before(DEADLINE, entry["used"]):
+                raise LaunchStop(f"no time for {step}")
             if step in GATED:
                 entry["estimate"] = estimate(step, records, plan)
                 if not tp.may_start(entry["used"], entry["estimate"], LIMITS):
                     raise LaunchStop(f"no time for {step}")
             if not sl.on_mains():
                 raise LaunchStop("not on mains power")
-            unit = f"lisjong-t1b-{os.getpid()}-{step}"
-            directory = args.home / "learning"
-            code, watch = run_scope(
-                unit, command, directory, logs, step, origin, DEADLINE
-            )
+            if step in AFTER_LEARN:
+                command = [*command, "--frozen-pin", records["learn"]["frozen"]]
+            code, watch = run_scope(args, step, command, logs, origin, owner)
             entry |= {"exit": code, "watch": watch, "teachers_left": left_behind()}
             path = args.out / f"step-{step}.json"
             if (
@@ -211,13 +271,27 @@ def launch(args, logs: Path) -> dict:
             ):
                 raise LaunchStop(step)
             records[step] = entry["record"] = json.loads(path.read_bytes())
+            # Everything of the step is collected: only now is its time and size known.
+            entry["ended"], entry["stored"] = sl.spent(origin), stored(args.out, logs)
+            if not sl.before(DEADLINE, entry["ended"]):
+                raise LaunchStop(f"the time is over after {step}")
+            if not fits(entry["stored"], LIMITS.record_bytes):
+                raise LaunchStop(f"too much output after {step}")
         document |= {"status": "PASS", "stage": "done"}
     except BaseException as error:
         document["error"] = repr(error)
         raise
     finally:
+        document["launcher"] = own_limits()
         document["raw_seconds"] = sl.spent(origin)
         sl.save(logs / "launch.json", document)
+    # The last record is on the disk; it counts as well.
+    end, size = sl.spent(origin), stored(args.out, logs)
+    if not sl.before(LIMITS.seconds, end) or not fits(size):
+        document |= {"status": "STOP", "stage": "record", "raw_seconds": end}
+        document["stored"] = size
+        sl.save(logs / "launch.json", document, "w")
+        raise LaunchStop("record")
     return document
 
 
@@ -247,7 +321,10 @@ def parse(argv):
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     args = parse(argv)
+    if args.command != "check" and not confined() and INSIDE not in os.environ:
+        move_inside(argv)
 
     def interrupted(number, _frame):
         raise SystemExit(f"launcher received signal {number}")
@@ -262,7 +339,7 @@ def main(argv=None) -> int:
         return 0 if all(checks.values()) else 1
     args.out.parent.mkdir(exist_ok=True)
     try:
-        done = launch(args, logs)
+        done = launch(args, logs, own_scope())
     except LaunchStop as error:
         print(f"STOP at {error}; see {logs}/launch.json. No retry.", file=sys.stderr)
         return 1

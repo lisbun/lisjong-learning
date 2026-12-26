@@ -36,7 +36,7 @@ from lisjong_arena.riichilab_source_pilot.materialization import (
 
 from adapters import miai_inputs as inputs
 from adapters.run import PLAN as GAME_PLAN
-from adapters.run import Stop, _json_digest, _strict
+from adapters.run import Stop, _file_digest, _json_digest, _strict
 from scripts import s2_data
 from scripts import t0_restore as t0
 from scripts import t1b_plan as tp
@@ -146,6 +146,23 @@ def script_of(table: t0.Table, raws: t0.Raws) -> teacher.GameScript:
 
 def answer_path(folder: Path, game_id: str, seat: int) -> Path:
     return folder / f"{game_id}.{seat}.json"
+
+
+def answer_files(folder: Path, games: Iterable[str]) -> list[Path]:
+    """The two files of every seat of these games."""
+    answers = [
+        answer_path(folder, g, n) for g in sorted(games) for n in range(tp.SEATS)
+    ]
+    return [p for a in answers for p in (a, a.with_suffix(".lines.gz"))]
+
+
+def answers_digest(folder: Path, games: Iterable[str]) -> str:
+    """One digest over the names and bytes of these files. A missing one is a STOP."""
+    try:
+        found = [[p.name, _file_digest(p)] for p in answer_files(folder, games)]
+    except FileNotFoundError as error:
+        raise Stop("an answer or its lines are missing") from error
+    return _json_digest(found)
 
 
 class Asker:

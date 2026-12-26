@@ -156,7 +156,13 @@ def _tuples(value):
     return tuple(map(_tuples, value)) if isinstance(value, list) else value
 
 
-def run_of(root: Path, *, confined: bool = False, worker: Path | None = None) -> tr.Run:
+def run_of(
+    root: Path,
+    *,
+    confined: bool = False,
+    worker: Path | None = None,
+    frozen: str | None = None,
+) -> tr.Run:
     saved = {k: v for k, v in td.load_json(root / "config.json").items()}
     config = td.Config(
         plan=tp.Plan(**{k: _tuples(v) for k, v in saved.pop("plan").items()}),
@@ -172,6 +178,7 @@ def run_of(root: Path, *, confined: bool = False, worker: Path | None = None) ->
         worker,
         root / "out",
         tr.Pins("", "", "", "", ""),
+        frozen,
         config,
         invented,
         confined,
@@ -317,6 +324,7 @@ def main(argv=None) -> int:
     p.add_argument("step", choices=tr.STEPS)
     p.add_argument("root", type=Path)
     p.add_argument("--confined", action="store_true")
+    p.add_argument("--frozen-pin")
     commands.add_parser("measure").add_argument("root", type=Path)
     args = parser.parse_args(argv)
     root = args.root.absolute()
@@ -328,7 +336,8 @@ def main(argv=None) -> int:
     if args.command == "measure":
         print(json.dumps(measure(root), indent=1))
         return 0
-    print(json.dumps(tr.step(run_of(root, confined=args.confined), args.step)))
+    run = run_of(root, confined=args.confined, frozen=args.frozen_pin)
+    print(json.dumps(tr.step(run, args.step)))
     return 0
 
 

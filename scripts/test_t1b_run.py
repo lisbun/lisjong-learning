@@ -85,7 +85,11 @@ class WholeRunTest(Case):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.records = {name: tr.step(cls.run_, name) for name in tr.STEPS}
+        cls.records = {}
+        for name in tr.STEPS:
+            cls.records[name] = found = tr.step(cls.run_, name)
+            if name == "learn":  # as the launcher does
+                cls.run_ = replace(cls.run_, frozen=found["frozen"])
 
     def test_everything_was_asked_and_scored(self):
         found, plan = self.records, self.run_.config.plan
@@ -136,6 +140,73 @@ class WholeRunTest(Case):
         path = run.out / "models/turn" / tp.LINEAR
         path.write_bytes(path.read_bytes()[:-1] + b"\x01")
         return run
+
+    def _refrozen(self, change) -> tr.Run:
+        """The run with another frozen record, and the launcher believing in it."""
+        run = self.copy(*SELECTED)
+        document = td.load_json(run.out / tr.FROZEN)
+        change(document)
+        encoded = json.dumps(document, sort_keys=True).encode()
+        (run.out / tr.FROZEN).write_bytes(encoded)
+        return replace(run, frozen=sha256(encoded).hexdigest())
+
+    def test_nothing_but_the_record_of_learn_opens_select(self):
+        def other_width(d):
+            turn = d["heads"]["turn"]
+            turn["width"] = 24 - turn["width"]
+
+        def other_epoch(d):
+            epochs = d["heads"]["turn"]["epochs"]
+            epochs["7-8"] = 3 - epochs["7-8"]
+
+        cases = {
+            "networks are not those": [
+                lambda d: d.update(kept=["discard"], heads={}),
+                lambda d: d.update(kept=[], heads={}),
+                lambda d: d["heads"].pop("response"),
+                lambda d: d.update(kept=["discard"]),
+            ],
+            "not one of the rules": [
+                lambda d: d.update(kept=["chi", "discard", "pon", "reach"]),
+                lambda d: d["kept"].append("kakan"),
+            ],
+            "does not follow": [other_width, other_epoch],
+            "a model is missing": [lambda d: d["heads"]["turn"]["models"].popitem()],
+            "another teacher": [lambda d: d.update(teacher="0" * 64)],
+        }
+        for text, changes in cases.items():
+            for change in changes:
+                run = self._refrozen(change)
+                pins = {
+                    "the launcher believes it": (run, text),
+                    "the launcher does not": (
+                        replace(run, frozen=self.run_.frozen),
+                        "not the one that learn left",
+                    ),
+                }
+                for name, (pinned, message) in pins.items():
+                    with self.subTest(text, pin=name):
+                        self.assertStop(message, tr.open_select, pinned)
+                        self.assertFalse((run.out / tr.OPENED).exists())
+        run = replace(self.copy(*SELECTED), frozen=None)
+        self.assertStop("nobody says", tr.step, run, "select")
+        self.assertFalse((run.out / tr.OPENED).exists())
+
+    def test_a_record_changed_after_the_opening_stops_everything_later(self):
+        run = self.copy(*SELECTED)
+        tr.open_select(run)
+        encoded = (run.out / tr.FROZEN).read_bytes()
+        (run.out / tr.FROZEN).write_bytes(encoded.replace(b'"kept"', b'"kept" '))
+        self.assertStop("not the one that learn left", tr.frozen, run)
+        other = replace(run, frozen="0" * 64)
+        self.assertStop("for other models", tr.select_raws, other, [])
+        self.assertStop("for other models", tr.judge, other, {"heads": {}})
+        (run.out / tr.FROZEN).write_bytes(encoded)
+        found = tr.frozen(run)
+        path = run.out / "models/turn" / tp.LINEAR
+        path.write_bytes(path.read_bytes()[:-1] + b"\x01")
+        table = self.run_.tables(s2_data.SELECT)[0]
+        self.assertStop("model changed", tr._score, (run, table, found))
 
     def test_no_step_runs_twice_or_early(self):
         for name in tr.STEPS[1:]:
@@ -188,7 +259,21 @@ class WholeRunTest(Case):
         run = self.copy(*later)
         path = min(run.answers.glob("*.lines.gz"))
         path.write_bytes(gzip.compress(gzip.decompress(path.read_bytes()) + b" "))
-        self.assertStop("transcript", tr.verify, run)
+        self.assertStop("changed after it was saved", tr.verify, run)
+
+    def test_verify_wants_every_seat(self):
+        later = ("started-verify.json", "step-verify.json")
+        self.assertEqual(self.records["verify"]["seats"], 4 * (7 + 3))
+        # A TRAIN seat is in no scored decision; its files count all the same.
+        seat = f"{self.run_.tables()[0].game.game_id}.2"
+        for lost in ((f"{seat}.json", f"{seat}.lines.gz"), (f"{seat}.lines.gz",)):
+            run = self.copy(*later, *lost)
+            self.assertStop("not those of every seat", tr.verify, run)
+        run = self.copy(*later)
+        path = run.answers / f"{seat}.json"
+        path.write_text(path.read_text() + " ")
+        self.assertStop("changed after it was saved", tr.verify, run)
+        self.assertStop("changed after it was saved", tr.learn, run)
 
     def test_an_answer_that_does_not_fit_stops(self):
         table = self.run_.tables()[0]

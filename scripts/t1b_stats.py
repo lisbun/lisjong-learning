@@ -137,7 +137,7 @@ def reports(decisions: list[dict], width: int, plan) -> dict:
     """Counts that change no verdict."""
     name = tp.model_name(plan.tables, width, 0)
     better, worse, acting = Counter(), Counter(), Counter()
-    top_differs, gain, source_only, tiles, tiles_differ = 0, 0, 0, 0, 0
+    top_differs, tied, gain, source_only, tiles, tiles_differ = 0, 0, 0, 0, 0, 0
     for d in decisions:
         mine = choice(d["ids"], d["scores"][name])
         family = dict(zip(d["ids"], d["families"], strict=True))
@@ -146,9 +146,12 @@ def reports(decisions: list[dict], width: int, plan) -> dict:
         worse[family[d["teacher"]]] += parents and not ours
         if family[d["teacher"]] != "pass":
             acting.update(n=1, network=ours, parent=parents)
-        if choice(d["ids"], d["target"]) != d["teacher"]:
+        share = dict(zip(d["ids"], d["target"], strict=True))[d["teacher"]]
+        if max(d["target"]) > share:  # only the sum of the riichi tiles can do this
             top_differs += 1
             gain += ours - parents
+        else:  # as large as another one, with the larger action number
+            tied += choice(d["ids"], d["target"]) != d["teacher"]
         source_only += ours and mine != d["teacher"]
         if d.get("riichi_choices", 0) > 1:
             tiles += 1
@@ -164,6 +167,7 @@ def reports(decisions: list[dict], width: int, plan) -> dict:
         },
         "reply_is_not_the_largest_target": {
             "decisions": top_differs,
+            "equal_shares_apart": tied,
             "agreement_gained": gain,
             "points_of_the_whole": None if not n else 100 * gain / n,
             "largest_possible_points": None if not n else 100 * top_differs / n,

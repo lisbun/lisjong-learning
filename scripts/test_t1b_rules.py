@@ -201,6 +201,12 @@ class StatsTest(unittest.TestCase):
         one = scored("t0", self.plan, target=[0.4, 0.0, 0.6], net=(3, 0, 0))
         found = stats.reports([one], 256, self.plan)["reply_is_not_the_largest_target"]
         self.assertEqual((found["decisions"], found["agreement_gained"]), (1, 1))
+        self.assertEqual(found["equal_shares_apart"], 0)
+
+    def test_equal_shares_are_not_the_sum_of_a_riichi(self):
+        one = scored("t0", self.plan, target=[0.5, 0.5, 0.0], teacher=2)
+        found = stats.reports([one], 256, self.plan)["reply_is_not_the_largest_target"]
+        self.assertEqual((found["decisions"], found["equal_shares_apart"]), (0, 1))
 
     def test_a_table_of_another_split_is_refused(self):
         with self.assertRaises(ValueError):

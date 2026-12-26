@@ -39,9 +39,15 @@ class Plan:
 class Limits:
     seconds: float = 8 * 3600
     reserve: float = 1.2
-    memory_bytes: int = 12 << 30  # every process, the teachers included
-    output_bytes: int = 20 * 10**9
+    memory_bytes: int = 12 << 30  # every process: launcher, step and teachers
+    launcher_bytes: int = 256 << 20
+    output_bytes: int = 20 * 10**9  # the output and the evidence together
+    record_bytes: int = 1 << 20  # of these, kept free for the last records
     workers: int = 4
+
+    def step_bytes(self, teacher_bytes: int) -> int:
+        """What is left for a step beside its launcher and all the teachers."""
+        return self.memory_bytes - self.launcher_bytes - self.workers * teacher_bytes
 
 
 def _order(salt: str, *parts: object) -> bytes:
