@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
 
 from lisjong.action_vocabulary import ACTION_VOCABULARY_VERSION, encode_action
@@ -27,6 +28,7 @@ from lisjong.policy_contract import (
 )
 from lisjong_arena.miai_teacher import log_answers as teacher
 from lisjong_arena.miai_teacher.errors import TeacherStop
+from lisjong_arena.miai_teacher.riichi_waits import living_declarations
 from lisjong_arena.miai_teacher.seat import require_same_replies
 from lisjong_arena.riichienv.adapter.tile_conversion import tile_to_mjai
 from lisjong_arena.riichilab_source_pilot.materialization import (
@@ -148,6 +150,10 @@ def answer_path(folder: Path, game_id: str, seat: int) -> Path:
     return folder / f"{game_id}.{seat}.json"
 
 
+def stop_path(folder: Path, game_id: str, seat: int) -> Path:
+    return folder / f"{game_id}.{seat}.stop.json"
+
+
 def answer_files(folder: Path, games: Iterable[str]) -> list[Path]:
     """The two files of every seat of these games."""
     answers = [
@@ -206,14 +212,30 @@ class Asker:
                         bot, found.transcript, **self._seconds, check=self._check
                     )
                     bot.finish()
-        except BaseException:
-            self._stopped.set()
+        except BaseException as error:
+            # Where and why comes first, and to the disk: the others are cancelled only
+            # then, and a cancelled seat leaves no such file.
+            try:
+                if not _cancelled(error):
+                    self._leave_a_note(game_id, script.seat, error)
+            except OSError as lost:
+                error.add_note(f"the position could not be saved: {lost!r}")
+            finally:
+                self._stopped.set()
             raise
         return {
             "answers": len(found.answers),
             "optional": dict(found.optional),
             "asked": 1 + again,
         }
+
+    def _leave_a_note(self, game_id: str, seat: int, error: BaseException) -> None:
+        """For this PC only: it names a position and holds the teacher's raw answer."""
+        found = {"game_id": game_id, "seat": seat, "error": repr(error)}
+        found["context"] = json.loads(
+            json.dumps(getattr(error, "context", {}), default=repr)
+        )
+        create_json(stop_path(self._folder, game_id, seat), found)
 
     def tables(self, scripts: Iterable, twice: set[tuple[str, int]]) -> dict:
         """`scripts` yields `(game_id, GameScript)`; it is read while seats are asked."""
@@ -270,6 +292,16 @@ def _origin(error: BaseException, running: set) -> BaseException:
 # -- the answers joined to the decisions -----------------------------------------------
 
 
+LEFT_OUT = ("all", "part")
+
+
+def left_out(supplied, declarations) -> str | None:
+    """Whether the teacher left out all the declaration tiles of a riichi, or some."""
+    if not supplied:
+        return None
+    return "all" if len(supplied) == len(declarations) else "part"
+
+
 @dataclass(frozen=True)
 class Taught:
     """One choice, with the reply and the shares of the teacher."""
@@ -280,7 +312,12 @@ class Taught:
     decision: DecisionContext
     chosen: int
     shares: dict[int, float]
-    declarations: tuple[DiscardAction, ...]
+    declarations: tuple[DiscardAction, ...]  # every legal one, whatever was listed
+    supplied: tuple[DiscardAction, ...] = ()  # left out by the teacher; never an input
+
+    @property
+    def left_out(self) -> str | None:
+        return left_out(self.supplied, self.declarations)
 
     @property
     def families(self) -> frozenset[str]:
@@ -295,7 +332,8 @@ class Taught:
         )
 
 
-def _saved(folder: Path, game_id: str, seat: int, identity: str) -> dict:
+def saved(folder: Path, game_id: str, seat: int, identity: str) -> dict:
+    """The answers of one seat, which must follow from its saved lines."""
     document = load_json(answer_path(folder, game_id, seat))
     expected = {
         "schema": teacher.SCHEMA,
@@ -311,7 +349,23 @@ def _saved(folder: Path, game_id: str, seat: int, identity: str) -> dict:
     }
     if len(out) != len(document["answers"]):
         raise Stop("two answers for one decision")
+    path = answer_path(folder, game_id, seat).with_suffix(".lines.gz")
+    text = gzip.decompress(path.read_bytes())
+    if sha256(text).hexdigest() != document["transcript_sha256"]:
+        raise Stop("a transcript differs from its answers")
+    try:
+        teacher.require_recorded(seat, document["answers"], json.loads(text))
+    except TeacherStop as error:
+        raise Stop(f"an answer does not follow from its lines: {error}") from error
     return out
+
+
+def _used_up(decision: DecisionContext, declarations) -> set[DiscardAction]:
+    """From the restored decision, not from the lines that the teacher got."""
+    seen = decision.input
+    melds = seen.players[int(seen.self_seat)].melds
+    tiles = seen.own_hand.concealed_tiles
+    return set(declarations) - set(living_declarations(tiles, melds, declarations))
 
 
 def taught(
@@ -329,7 +383,7 @@ def taught(
     )
     if not result.supported:
         raise Stop("a game is not restored any more")
-    saved = {n: _saved(folder, gid, n, identity) for n in range(tp.SEATS)}
+    answers = {n: saved(folder, gid, n, identity) for n in range(tp.SEATS)}
     out = []
     for o in seen:
         legal, seat = o.decision.legal_actions, int(o.actor_seat)
@@ -337,7 +391,7 @@ def taught(
             continue
         if o.decision.input.players[seat].riichi is RiichiState.DECLARED:
             continue  # the tile of a declaration: always the parent's
-        answer = saved[seat].pop((o.round_ordinal, o.prefix_event_index), None)
+        answer = answers[seat].pop((o.round_ordinal, o.prefix_event_index), None)
         if answer is None:
             raise Stop("a choice without an answer")
         shares = {i: p for i, p in answer["probabilities"]}
@@ -347,6 +401,12 @@ def taught(
             raise Stop("the shares do not belong to the legal actions")
         if answer["chosen"] not in by_id:
             raise Stop("the reply is not legal")
+        declarations = tuple(by_id[i] for i, _ in answer["declarations"])
+        if bool(declarations) != any(type(a) is RiichiAction for a in legal):
+            raise Stop("the declaration tiles do not belong to the legal actions")
+        supplied = tuple(by_id[i] for i in answer["supplied"])
+        if supplied and set(supplied) != _used_up(o.decision, declarations):
+            raise Stop("the supplied tiles are not those without a wait that is left")
         out.append(
             Taught(
                 seat,
@@ -355,10 +415,11 @@ def taught(
                 o.decision,
                 answer["chosen"],
                 shares,
-                tuple(by_id[i] for i, _ in answer["declarations"]),
+                declarations,
+                supplied,
             )
         )
-    if any(saved.values()):
+    if any(answers.values()):
         raise Stop("an answer without its choice")
     return out, result.unresolved_rows
 
@@ -440,6 +501,7 @@ def judged(item: Taught, found, policy) -> dict:
             raise Stop("the parent does not declare a possible riichi")
         out |= {
             "riichi_choices": len({a.tile for a in item.declarations}),
+            "left_out": item.left_out,
             "riichi_tile": same_move(found.riichi_tile),
             "parent_tile": same_move(
                 next(

@@ -96,14 +96,26 @@ def invented(script):
 
 
 def _game(n: int) -> tuple[str, bytes]:
-    from _miai_teacher_log_fixtures import play
+    from _miai_teacher_log_fixtures import kan_round, play
 
     gid = deals.game_id(n)
     events = play(n)
     ends = [i for i, e in enumerate(events) if e["type"] == "end_kyoku"]
-    events = [*events[: ends[ROUNDS - 1] + 1], {"type": "end_game"}]
+    events = events[: ends[ROUNDS - 1] + 1]
+    # One more round with a riichi whose waits are used up, for all of its declaration
+    # tiles or for one of two. The fake teacher does not list those, like the real one.
+    drawn = "N" if n % 2 else "6p"
+    events += [*kan_round(drawn, (drawn, True, False)), {"type": "end_game"}]
     events[0] = {"type": "start_game", "game_uuid": gid, "names": list("ABCD")}
     return gid, deals.encode(events)
+
+
+def _target(gid: str, raw: bytes) -> list:
+    """What names the turn of seat 0 whose riichi is left out as a whole."""
+    events = [json.loads(line) for line in gzip.decompress(raw).splitlines()]
+    kan = max(i for i, e in enumerate(events) if e["type"] == "ankan")
+    turn = next(i for i in range(kan, len(events)) if events[i]["type"] == "tsumo")
+    return ["fixture", gid, 0, 0, turn, 0, True] if events[turn]["pai"] == "N" else []
 
 
 def _recorded(job) -> tuple[dict, bytes]:
@@ -143,6 +155,9 @@ def build(root: Path) -> None:
     (root / "s2.json").write_text(json.dumps({"games": [g for g, _ in found]}))
     (root / "t0.jsonl").write_bytes(b"".join(line for _, line in found))
     (root / "bot.json").write_text(json.dumps(BOT))
+    train = [t.game.game_id for t in t0.tables(parent, data, s2_data.TRAIN)]
+    named = [_target(gid, logs[gid]) for gid in train]
+    (root / "target.json").write_text(json.dumps([next(filter(None, named))]))
     plan = replace(tp.Plan(), **SMALL_PLAN)
     digests = {
         "s2_result": _file_digest(root / "s2.json"),
@@ -162,6 +177,7 @@ def run_of(
     confined: bool = False,
     worker: Path | None = None,
     frozen: str | None = None,
+    out: str = "out",
 ) -> tr.Run:
     saved = {k: v for k, v in td.load_json(root / "config.json").items()}
     config = td.Config(
@@ -176,12 +192,14 @@ def run_of(
         root / "t0.jsonl",
         root / "bot.json",
         worker,
-        root / "out",
+        root / out,
         tr.Pins("", "", "", "", ""),
         frozen,
         config,
         invented,
         confined,
+        root / "target.json",
+        _file_digest(root / "target.json"),
     )
     arena = Path(lisjong_arena.__file__).resolve().parents[2]
     pins = tr.Pins(
@@ -321,7 +339,7 @@ def main(argv=None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("build").add_argument("root", type=Path)
     p = commands.add_parser("step")
-    p.add_argument("step", choices=tr.STEPS)
+    p.add_argument("step", choices=(*tr.STEPS, tr.SEAT))
     p.add_argument("root", type=Path)
     p.add_argument("--confined", action="store_true")
     p.add_argument("--frozen-pin")
@@ -336,7 +354,8 @@ def main(argv=None) -> int:
     if args.command == "measure":
         print(json.dumps(measure(root), indent=1))
         return 0
-    run = run_of(root, confined=args.confined, frozen=args.frozen_pin)
+    out = "out-seat" if args.step == tr.SEAT else "out"
+    run = run_of(root, confined=args.confined, frozen=args.frozen_pin, out=out)
     print(json.dumps(tr.step(run, args.step)))
     return 0
 
