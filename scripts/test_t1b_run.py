@@ -26,6 +26,7 @@ from _miai_teacher_log_fixtures import FakeLogTeacher, riichi_log, script_of
 from lisjong.action_vocabulary import encode_action
 from lisjong.learning.l2a_encoding import ENCODING_M1
 from lisjong.policy_contract import DecisionContext, DiscardAction, RiichiAction
+from lisjong_arena.miai_teacher import log_answers as teacher
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.policy_catalog import create_placement_aware_speed_call
 
@@ -351,6 +352,7 @@ class WholeRunTest(Case):
                 path.write_text(json.dumps(document))
                 with run.raws([table]) as raws:
                     self.assertStop(text, td.taught, table, raws, run.answers, identity)
+        self.partly_lost(identity)
         # The restored hand has the last word, not the lines that the teacher got.
         with (
             patch.object(td, "living_declarations", lambda _t, _m, declared: declared),
@@ -364,6 +366,41 @@ class WholeRunTest(Case):
                 self.run_.answers,
                 identity,
             )
+
+    def partly_lost(self, identity: str) -> None:
+        """A supplied tile lost with its mark, and one recorded twice, in both splits."""
+        splits = (s2_data.TRAIN, s2_data.SELECT)
+        found = set()
+        for split, table in ((s, t) for s in splits for t in self.run_.tables(s)):
+            gid = table.game.game_id
+            path = td.answer_path(self.run_.answers, gid, 0)
+            document = td.load_json(path)
+            part = [
+                a
+                for a in document["answers"]
+                if td.left_out(a["supplied"], a["declarations"]) == "part"
+            ]
+            if not part:
+                continue
+            found.add(split)
+            [answer] = part
+            [gone] = answer["supplied"]
+            whole = answer["declarations"]
+            for text, tiles, marks in (
+                ("not all the legal", [x for x in whole if x[0] != gone], []),
+                ("does not follow", [*whole, [gone, 0.0]], [gone]),
+            ):
+                with self.subTest(text, split=split):
+                    run = self.copy()
+                    answer.update(declarations=tiles, supplied=marks)
+                    td.answer_path(run.answers, gid, 0).write_text(json.dumps(document))
+                    if not marks:  # everything else about this record is in order
+                        td.saved(run.answers, gid, 0, identity)
+                    with run.raws([table]) as raws:
+                        self.assertStop(
+                            text, td.taught, table, raws, run.answers, identity
+                        )
+        self.assertEqual(found, {*splits})
 
 
 class PartsTest(Case):
@@ -498,6 +535,62 @@ class PartsTest(Case):
                 asker._seat("g", script, False)
         self.assertIn("could not be saved", caught.exception.__notes__[0])
         self.assertTrue(asker._stopped.is_set())
+
+    def _asked(self, table) -> tr.Run:
+        run = replace(self.run_, out=Path(tempfile.mkdtemp(dir=self.root)))
+        run.answers.mkdir()
+        with run.raws([table]) as raws:
+            tr.ask(run, [table], raws, set())
+        return run
+
+    def test_a_used_up_tile_that_the_teacher_lists_is_kept_as_it_is(self):
+        table = self.run_.tables()[0]
+        with patch("_miai_teacher_log_fixtures._keeps_a_wait", lambda *_: True):
+            run = self._asked(table)
+        identity = tr._json_digest(run.teacher().to_document())
+        with run.raws([table]) as raws:
+            found, _ = td.taught(table, raws, run.answers, identity)
+        self.assertEqual([t for t in found if t.supplied], [])
+        # The used-up riichi is there, and its tiles are all in the record.
+        riichi = [t for t in found if t.declarations]
+        used = [t for t in riichi if td._used_up(t.decision, t.declarations)]
+        self.assertTrue(used)
+
+    def test_a_tile_lost_with_its_mark_is_not_even_saved(self):
+        table = next(
+            t
+            for t in self.run_.tables()
+            if any(
+                td.left_out(a["supplied"], a["declarations"]) == "part"
+                for a in self._answers(t)
+            )
+        )
+        whole = teacher.SeatAnswers.to_document
+
+        def lost(found, **names):
+            document = whole(found, **names)
+            for a in document["answers"]:
+                a["declarations"] = [
+                    x for x in a["declarations"] if x[0] not in a["supplied"]
+                ]
+                a["supplied"] = []
+            return document
+
+        run = replace(self.run_, out=Path(tempfile.mkdtemp(dir=self.root)))
+        run.answers.mkdir()
+        with (
+            patch.object(teacher.SeatAnswers, "to_document", lost),
+            run.raws([table]) as raws,
+        ):
+            self.assertStop("not all the legal", tr.ask, run, [table], raws, set())
+        gid = table.game.game_id
+        self.assertFalse(td.answer_path(run.answers, gid, 0).exists())
+        self.assertTrue(td.stop_path(run.answers, gid, 0).exists())
+
+    def _answers(self, table) -> list[dict]:
+        run = self._asked(table)
+        path = td.answer_path(run.answers, table.game.game_id, 0)
+        return td.load_json(path)["answers"]
 
     def _seat_run(self, change=lambda *_: None, launch=None) -> tr.Run:
         @contextmanager

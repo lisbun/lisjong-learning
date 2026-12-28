@@ -201,9 +201,10 @@ class Asker:
                 )
                 bot.finish()
             path = answer_path(self._folder, game_id, script.seat)
-            create_json(
-                path, found.to_document(game_id=game_id, teacher=self._identity)
-            )
+            document = found.to_document(game_id=game_id, teacher=self._identity)
+            for answer in document["answers"]:
+                require_declarations(answer, script.steps[answer["line"]].declarations)
+            create_json(path, document)
             lines = json.dumps(found.transcript).encode("ascii")
             create(path.with_suffix(".lines.gz"), gzip.compress(lines, 6, mtime=0))
             if again:
@@ -332,6 +333,18 @@ class Taught:
         )
 
 
+def require_declarations(answer: dict, legal: Iterable[DiscardAction]) -> None:
+    """The recorded tiles are all the legal ones, marked or not, each of them once.
+
+    `legal` comes from the restored game: a record that lost a supplied tile together
+    with its mark agrees with the lines and the raw answer of the teacher.
+    """
+    if sorted(i for i, _ in answer["declarations"]) != sorted(
+        map(encode_action, legal)
+    ):
+        raise Stop("the declaration tiles are not all the legal ones")
+
+
 def saved(folder: Path, game_id: str, seat: int, identity: str) -> dict:
     """The answers of one seat, which must follow from its saved lines."""
     document = load_json(answer_path(folder, game_id, seat))
@@ -374,8 +387,9 @@ def taught(
     """Every choice but that of a declaration tile, and the number of unresolved ones."""
     gid = table.game.game_id
     seen: list = []
+    events = events_for(gid, raws.read(table.game))
     result = materialize_game(
-        events_for(gid, raws.read(table.game)),
+        events,
         game_id=gid,
         target_seats={Seat(n): bot for n, bot in enumerate(table.bots)},
         game_mode=GAME_PLAN.game_mode,
@@ -401,9 +415,16 @@ def taught(
             raise Stop("the shares do not belong to the legal actions")
         if answer["chosen"] not in by_id:
             raise Stop("the reply is not legal")
+        possible = ()
+        if any(type(a) is RiichiAction for a in legal):
+            possible = teacher.legal_declarations(
+                events[: o.prefix_event_index + 1],
+                seat,
+                legal,
+                game_mode=GAME_PLAN.game_mode,
+            )
+        require_declarations(answer, possible)
         declarations = tuple(by_id[i] for i, _ in answer["declarations"])
-        if bool(declarations) != any(type(a) is RiichiAction for a in legal):
-            raise Stop("the declaration tiles do not belong to the legal actions")
         supplied = tuple(by_id[i] for i in answer["supplied"])
         if supplied and set(supplied) != _used_up(o.decision, declarations):
             raise Stop("the supplied tiles are not those without a wait that is left")
