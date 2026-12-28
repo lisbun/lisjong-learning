@@ -315,6 +315,37 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(sizes, [256 << 20, 7936 << 20, *[1 << 30] * 4])
         self.assertEqual(sum(sizes), 12 << 30)
 
+    def test_the_run_wants_the_seat_that_passed_with_the_same_pins(self):
+        pins = {f"{n}_pin": f"p-{n}" for n in tl.PINS}
+        args = SimpleNamespace(home=self.home, **pins)
+        self.assertFalse(tl.seat_passed(args))
+        record = {
+            "identities": {n: f"p-{n}" for n in tl.PINS},
+            "target": tp.SEAT_TARGET,
+            "left_out": 1,
+        }
+        path = self.home / "evidence/t1b-seat/launch.json"
+        path.parent.mkdir(parents=True)
+
+        def saved(status="PASS", stage="done", **changes):
+            steps = {tl.SEAT: {"record": record | changes}}
+            path.write_text(
+                json.dumps({"status": status, "stage": stage, "steps": steps})
+            )
+            return tl.seat_passed(args)
+
+        self.assertTrue(saved())
+        self.assertFalse(saved(status="STOP"))
+        self.assertFalse(saved(status="UNCONFIRMED"))
+        self.assertFalse(saved(target="0" * 64))
+        self.assertFalse(saved(left_out=0))
+        for name in tl.PINS:
+            changed = record["identities"] | {name: "other"}
+            with self.subTest(name):
+                self.assertFalse(saved(identities=changed))
+        path.write_text("{}")
+        self.assertFalse(tl.seat_passed(args))
+
     def test_the_commands_of_the_run(self):
         words = "run H --source S --s2-result R --t0-records T --bot B".split()
         for pin in tl.PINS:
@@ -329,6 +360,13 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual((parsed.step, parsed.worker_pin), ("select", "p-worker"))
         self.assertEqual(parsed.bot, args.bot)
         self.assertIsNone(parsed.frozen_pin)
+        self.assertIsNone(parsed.target)
+        seat = tl.parse([tl.SEAT, *words[1:], "--target", "F"])
+        self.assertEqual(seat.out, seat.home / "out/t1b-seat")
+        [(name, command)] = tl.commands(seat).items()
+        parsed = tr.parser().parse_args([str(x) for x in command[4:]])
+        self.assertEqual((name, parsed.step), (tl.SEAT, tr.SEAT))
+        self.assertEqual((parsed.target, parsed.out), (seat.target, seat.out))
         whole = tl.LIMITS.launcher_bytes + tl.SCOPE_BYTES + 4 * tl.TEACHER_BYTES
         self.assertEqual(whole, 12 << 30)
 

@@ -208,6 +208,30 @@ class StatsTest(unittest.TestCase):
         found = stats.reports([one], 256, self.plan)["reply_is_not_the_largest_target"]
         self.assertEqual((found["decisions"], found["equal_shares_apart"]), (0, 1))
 
+    def test_what_the_left_out_riichi_adds_to_the_third_question(self):
+        """Kinds apart; the teacher can still declare when only a part is left out."""
+        plain = scored("t0", self.plan)
+        *_, riichi = plain["ids"]
+        first = plain["ids"][0]
+        declares = scored("t1", self.plan, net=(3, 0, 0), teacher=riichi, parent=riichi)
+        discards = scored("t2", self.plan, net=(3, 0, 0), teacher=first, parent=riichi)
+        some = [
+            plain | {"left_out": None},
+            declares | {"left_out": "part"},
+            discards | {"left_out": "all"},
+            discards | {"left_out": "all"},
+        ]
+        found = stats.reports(some, 256, self.plan)["riichi_left_out"]
+        part, whole = found["part"], found["all"]
+        self.assertEqual((part["decisions"], part["tables"]), (1, 1))
+        self.assertEqual((part["network_agrees"], part["parent_agrees"]), (0, 1))
+        self.assertEqual(part["points_of_the_whole"], -25)
+        self.assertEqual((whole["decisions"], whole["tables"]), (2, 1))
+        self.assertEqual((whole["network_agrees"], whole["parent_agrees"]), (2, 0))
+        self.assertEqual(whole["points_of_the_whole"], 50)
+        empty = stats.reports([], 256, self.plan)["riichi_left_out"]["all"]
+        self.assertIsNone(empty["points_of_the_whole"])
+
     def test_a_table_of_another_split_is_refused(self):
         with self.assertRaises(ValueError):
             stats.judge([scored("x", self.plan)], self.tables, 256, self.plan)

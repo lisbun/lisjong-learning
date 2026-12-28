@@ -3,7 +3,9 @@
 One decision is a dict: `table`, `head`, `ids` (ascending action numbers), `same` (one
 key per candidate, equal for the same move drawn or held), `families`, `target`,
 `teacher` and `parent` (action numbers), `scores` (by model), and for a possible riichi
-`riichi_tile` and `parent_tile`. See docs/t1b-teacher-b.md.
+`riichi_tile`, `parent_tile` and `left_out` ("all" or "part" of the declaration tiles that
+the teacher did not list because their waits are used up, or None). See
+docs/t1b-teacher-b.md.
 """
 
 import math
@@ -138,6 +140,8 @@ def reports(decisions: list[dict], width: int, plan) -> dict:
     name = tp.model_name(plan.tables, width, 0)
     better, worse, acting = Counter(), Counter(), Counter()
     top_differs, tied, gain, source_only, tiles, tiles_differ = 0, 0, 0, 0, 0, 0
+    left = {kind: Counter() for kind in ("all", "part")}
+    left_tables = {kind: set() for kind in left}
     for d in decisions:
         mine = choice(d["ids"], d["scores"][name])
         family = dict(zip(d["ids"], d["families"], strict=True))
@@ -153,6 +157,9 @@ def reports(decisions: list[dict], width: int, plan) -> dict:
         else:  # as large as another one, with the larger action number
             tied += choice(d["ids"], d["target"]) != d["teacher"]
         source_only += ours and mine != d["teacher"]
+        if (kind := d.get("left_out")) is not None:
+            left[kind].update(n=1, network=ours, parent=parents)
+            left_tables[kind].add(d["table"])
         if d.get("riichi_choices", 0) > 1:
             tiles += 1
             tiles_differ += d["riichi_tile"] != d["parent_tile"]
@@ -171,6 +178,18 @@ def reports(decisions: list[dict], width: int, plan) -> dict:
             "agreement_gained": gain,
             "points_of_the_whole": None if not n else 100 * gain / n,
             "largest_possible_points": None if not n else 100 * top_differs / n,
+        },
+        "riichi_left_out": {
+            kind: {
+                "decisions": found["n"],
+                "tables": len(left_tables[kind]),
+                "network_agrees": found["network"],
+                "parent_agrees": found["parent"],
+                "points_of_the_whole": None
+                if not n
+                else 100 * (found["network"] - found["parent"]) / n,
+            }
+            for kind, found in left.items()
         },
         "same_tile_other_source": source_only,
         "riichi_with_several_tiles": {"decisions": tiles, "other_tile": tiles_differ},

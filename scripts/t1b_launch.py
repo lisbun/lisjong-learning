@@ -1,8 +1,9 @@
 """T1 stage B: start the steps of `t1b_run` in order, and watch them from outside.
 
     python -B -m scripts.t1b_launch check HOME <inputs> <pins>       (starts nothing)
+    python -B -m scripts.t1b_launch seat HOME <inputs> <pins> --target FILE
     python -B -m scripts.t1b_launch run HOME <inputs> <pins>
-    python -B -m scripts.t1b_launch rehearse HOME --fixture ROOT     (synthetic games)
+    python -B -m scripts.t1b_launch rehearse HOME --fixture ROOT [--seat]  (synthetic)
 
 HOME holds the checkouts `learning` and `arena`, a `venv`, and gets `out` and `evidence`.
 Everything together stays inside 12 GiB without swap: this launcher moves itself into a
@@ -15,6 +16,9 @@ judged again after the last collection and once more after the last record.
 
 `launch.json` alone says how it ended. It says UNCONFIRMED until the last look at the
 size and then at the clock is over; PASS replaces it in one rename, the last thing done.
+
+`seat` asks one seat with a launch, an output and limits of its own; `run` starts only if
+that launch passed with the same pins.
 
 What `learn` froze is remembered here, outside the output, and given to `select` and
 `verify`. The evidence directory is the latch: a launch happens once, the first failure
@@ -37,6 +41,7 @@ from lisjong_arena.miai_teacher.sandbox import own_scope, teacher_units
 from scripts import s2_launch as sl
 from scripts import t1b_plan as tp
 
+SEAT = "seat"
 STEPS = ("check", "restore", "ask-first", "ask-rest", "learn", "select", "verify")
 GATED = ("ask-rest", "learn", "select")
 AFTER_LEARN = ("select", "verify")
@@ -201,12 +206,30 @@ def commands(args) -> dict[str, list]:
     python = [args.home / "venv/bin/python", "-B", "-m"]
     if args.command == "rehearse":
         module = [*python, "scripts.t1b_fixture", "step"]
-        return {s: [*module, s, args.fixture, "--confined"] for s in STEPS}
+        steps = (SEAT,) if args.seat else STEPS
+        return {s: [*module, s, args.fixture, "--confined"] for s in steps}
     given = [getattr(args, name) for name in INPUTS]
     given += [args.home / "learning/target/release/lisjong-learning", args.out]
     pins = [x for n in PINS for x in (f"--{n}-pin", getattr(args, f"{n}_pin"))]
     module = [*python, "scripts.t1b_run"]
+    if args.command == SEAT:
+        return {SEAT: [*module, SEAT, *given, *pins, "--target", args.target]}
     return {s: [*module, s, *given, *pins] for s in STEPS}
+
+
+def seat_passed(args) -> bool:
+    """The seat was asked before, by the same code and teacher, and came out as fixed."""
+    try:
+        found = json.loads((args.home / "evidence/t1b-seat/launch.json").read_bytes())
+        record = found["steps"][SEAT]["record"]
+        same = all(record["identities"][n] == getattr(args, f"{n}_pin") for n in PINS)
+        return (
+            (found["status"], found["stage"]) == ("PASS", "done")
+            and same
+            and (record["target"], record["left_out"]) == (tp.SEAT_TARGET, 1)
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def preflight(args) -> dict[str, bool]:
@@ -232,6 +255,8 @@ def preflight(args) -> dict[str, bool]:
             root, pin = args.home / name, getattr(args, f"{name}_pin")
             checks[f"{name} revision"] = sl.git(root, "rev-parse", "HEAD") == pin
             checks[f"{name} is clean"] = sl.git(root, "status", "--porcelain") == ""
+    if args.command in ("check", "run"):
+        checks["the seat was asked and passed"] = seat_passed(args)
     return checks
 
 
@@ -334,23 +359,28 @@ def launch(args, logs: Path, owner: str | None = None) -> dict:
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     subs = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "run", "rehearse"):
+    for name in ("check", SEAT, "run", "rehearse"):
         p = subs.add_parser(name)
         p.add_argument("home", type=Path)
         if name == "rehearse":
             p.add_argument("--fixture", type=Path, required=True)
+            p.add_argument("--seat", action="store_true")
             continue
         for given in INPUTS:
             p.add_argument(f"--{given.replace('_', '-')}", type=Path, required=True)
         for pin in PINS:
             p.add_argument(f"--{pin}-pin", required=True)
+        if name == SEAT:
+            p.add_argument("--target", type=Path, required=True)
     args = parser.parse_args(argv)
     args.home = args.home.resolve()
     if args.command == "rehearse":
         args.fixture = args.fixture.absolute()
-        args.out = args.fixture / "out"
+        args.out = args.fixture / ("out-seat" if args.seat else "out")
     else:
-        args.out = args.home / "out/t1b"
+        args.out = args.home / ("out/t1b-seat" if args.command == SEAT else "out/t1b")
+        if args.command == SEAT:
+            args.target = args.target.absolute()
         for given in INPUTS:  # links stay visible, to be refused
             setattr(args, given, getattr(args, given).absolute())
     return args
@@ -367,7 +397,8 @@ def main(argv=None) -> int:
 
     for number in sl.SIGNALS:
         signal.signal(number, interrupted)
-    logs = args.home / "evidence" / f"t1b-{args.command}"
+    kind = "rehearse-seat" if getattr(args, "seat", False) else args.command
+    logs = args.home / "evidence" / f"t1b-{kind}"
     if args.command == "check":
         checks = preflight(args)
         checks["not started before"] = not (args.home / "evidence/t1b-run").exists()

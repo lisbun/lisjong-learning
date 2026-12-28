@@ -10,6 +10,9 @@ HOLDOUT_SALT = "lisjong-155-t1b-holdout-v1"
 REPLAY_SALT = "lisjong-155-t1b-replay-v1"
 FIRST_SALT = "lisjong-155-t1b-first-v1"
 BOOTSTRAP_SEED = "lisjong-155-t1b-bootstrap-v1"
+# The one seat that is asked before the run, and what must differ there. Its position
+# stays on the PC of the run; this is the SHA-256 of the file that names it.
+SEAT_TARGET = "f6b3835f1c717e1b159386c1ffbb75106b3dfe3d5f803f48fba434f085bb02e3"
 SEATS = 4
 HEADS = ("turn", "response")
 INITS = (0, 1, 2)

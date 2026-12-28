@@ -19,11 +19,14 @@ from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from _miai_teacher_log_fixtures import FakeLogTeacher, riichi_log, script_of
 from lisjong.action_vocabulary import encode_action
 from lisjong.learning.l2a_encoding import ENCODING_M1
 from lisjong.policy_contract import DecisionContext, DiscardAction, RiichiAction
+from lisjong_arena.miai_teacher import log_answers as teacher
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.policy_catalog import create_placement_aware_speed_call
 
@@ -116,6 +119,43 @@ class WholeRunTest(Case):
         for row in riichi:
             self.assertEqual(row["families"][row["ids"].index(row["parent"])], "reach")
             self.assertIn(row["parent_tile"], row["same"])
+
+    def test_a_riichi_that_was_left_out_is_kept_with_a_zero(self):
+        """Every game of the fixture has one: all tiles in the odd ones, else a part."""
+        with gzip.open(self.run_.out / "scores.jsonl.gz") as handle:
+            rows = [json.loads(line) for line in handle]
+        left = [r for r in rows if r.get("left_out")]
+        kinds = Counter(r["left_out"] for r in left)
+        self.assertEqual(set(kinds), {"all", "part"})
+        for row in left:
+            at = row["families"].index("reach")
+            self.assertEqual(row["target"][at] == 0, row["left_out"] == "all")
+            self.assertEqual(row["parent"], row["ids"][at])
+            if row["left_out"] == "all":
+                self.assertNotEqual(row["teacher"], row["ids"][at])
+        reports = td.load_json(self.run_.out / "result.json")["heads"]["turn"]
+        for step, tables in (("learn", 7), ("select", 3)):
+            found = self.records[step]["riichi_left_out"]
+            self.assertEqual(sum(f["decisions"] for f in found.values()), tables)
+            for kind, counts in found.items():
+                self.assertEqual(counts["of_a_network"], counts["decisions"])
+                self.assertEqual(counts["tables"], counts["decisions"])
+                if step == "select":
+                    report = reports["reports"]["riichi_left_out"][kind]
+                    self.assertEqual(counts["of_a_network"], kinds[kind])
+                    self.assertEqual(report["decisions"], kinds[kind])
+                    self.assertEqual(report["tables"], counts["tables"])
+
+    def test_verify_compares_the_mark_with_the_saved_answers(self):
+        run = self.copy("started-verify.json", "step-verify.json")
+        path = run.out / "scores.jsonl.gz"
+        text = gzip.decompress(path.read_bytes())
+        self.assertIn(b'"left_out": "part"', text)
+        changed = text.replace(b'"left_out": "part"', b'"left_out": "all"', 1)
+        path.write_bytes(gzip.compress(changed, 6, mtime=0))
+        result = json.dumps(tr.judge(run, tr.frozen(run)), sort_keys=True)
+        (run.out / "result.json").write_text(result)
+        self.assertStop("scored decision differs", tr.verify, run)
 
     def test_the_frozen_record_binds_every_model(self):
         found = td.load_json(self.run_.out / tr.FROZEN)
@@ -289,10 +329,19 @@ class WholeRunTest(Case):
         def add(d):
             d["answers"].append(d["answers"][-1] | {"round_ordinal": 99})
 
+        def left(d):
+            return next(a for a in d["answers"] if a["supplied"])
+
+        def round_(d):
+            d["answers"][3]["round_ordinal"] += 50
+
         for text, change in (
             ("without an answer", drop),
-            ("shares", share),
-            ("without its choice", add),
+            ("shares|does not follow", share),
+            ("does not follow", add),
+            ("without an answer", round_),
+            ("does not follow", lambda d: left(d).update(supplied=[])),
+            ("does not follow", lambda d: left(d)["declarations"].pop()),
             ("another teacher", lambda d: d.update(teacher="x")),
         ):
             with self.subTest(text):
@@ -303,6 +352,55 @@ class WholeRunTest(Case):
                 path.write_text(json.dumps(document))
                 with run.raws([table]) as raws:
                     self.assertStop(text, td.taught, table, raws, run.answers, identity)
+        self.partly_lost(identity)
+        # The restored hand has the last word, not the lines that the teacher got.
+        with (
+            patch.object(td, "living_declarations", lambda _t, _m, declared: declared),
+            self.run_.raws([table]) as raws,
+        ):
+            self.assertStop(
+                "supplied tiles",
+                td.taught,
+                table,
+                raws,
+                self.run_.answers,
+                identity,
+            )
+
+    def partly_lost(self, identity: str) -> None:
+        """A supplied tile lost with its mark, and one recorded twice, in both splits."""
+        splits = (s2_data.TRAIN, s2_data.SELECT)
+        found = set()
+        for split, table in ((s, t) for s in splits for t in self.run_.tables(s)):
+            gid = table.game.game_id
+            path = td.answer_path(self.run_.answers, gid, 0)
+            document = td.load_json(path)
+            part = [
+                a
+                for a in document["answers"]
+                if td.left_out(a["supplied"], a["declarations"]) == "part"
+            ]
+            if not part:
+                continue
+            found.add(split)
+            [answer] = part
+            [gone] = answer["supplied"]
+            whole = answer["declarations"]
+            for text, tiles, marks in (
+                ("not all the legal", [x for x in whole if x[0] != gone], []),
+                ("does not follow", [*whole, [gone, 0.0]], [gone]),
+            ):
+                with self.subTest(text, split=split):
+                    run = self.copy()
+                    answer.update(declarations=tiles, supplied=marks)
+                    td.answer_path(run.answers, gid, 0).write_text(json.dumps(document))
+                    if not marks:  # everything else about this record is in order
+                        td.saved(run.answers, gid, 0, identity)
+                    with run.raws([table]) as raws:
+                        self.assertStop(
+                            text, td.taught, table, raws, run.answers, identity
+                        )
+        self.assertEqual(found, {*splits})
 
 
 class PartsTest(Case):
@@ -393,6 +491,204 @@ class PartsTest(Case):
             asker.tables(games, set())
         self.assertNotEqual(caught.exception.reason, "cancelled")
         self.assertLess(len(list(folder.glob("*.json"))), 40)
+        # The position is on the disk, and a cancelled seat leaves none.
+        notes = [td.load_json(p) for p in folder.glob("*.stop.json")]
+        self.assertTrue(notes)
+        for note in notes:
+            self.assertEqual(note["seat"], 2)
+            self.assertNotIn("cancelled", note["error"])
+            self.assertEqual(note["context"]["seat"], 2)
+            self.assertIn("top_k", note["context"]["answer"])
+            self.assertTrue(note["context"]["legal"])
+
+    def test_the_note_is_written_before_the_others_are_cancelled(self):
+        folder = Path(tempfile.mkdtemp(dir=self.root))
+
+        @contextmanager
+        def launch(_seat):
+            raise TeacherStop("broken", "at the start")
+            yield
+
+        asker = td.Asker(
+            launch, "x", folder, start_seconds=5, reply_seconds=5, workers=4
+        )
+        order = []
+        write = td.create_json
+
+        def slow(path, value):
+            order.append(asker._stopped.is_set())
+            write(path, value)
+
+        script = SimpleNamespace(seat=1)
+        with patch.object(td, "create_json", slow), self.assertRaises(TeacherStop):
+            asker._seat("g", script, False)
+        self.assertEqual(order, [False])
+        self.assertTrue(asker._stopped.is_set())
+        self.assertTrue(td.stop_path(folder, "g", 1).is_file())
+
+        def full(_path, _value):
+            raise OSError("no space")
+
+        asker._stopped.clear()
+        with patch.object(td, "create_json", full):
+            with self.assertRaisesRegex(TeacherStop, "broken") as caught:
+                asker._seat("g", script, False)
+        self.assertIn("could not be saved", caught.exception.__notes__[0])
+        self.assertTrue(asker._stopped.is_set())
+
+    def _asked(self, table) -> tr.Run:
+        run = replace(self.run_, out=Path(tempfile.mkdtemp(dir=self.root)))
+        run.answers.mkdir()
+        with run.raws([table]) as raws:
+            tr.ask(run, [table], raws, set())
+        return run
+
+    def test_a_used_up_tile_that_the_teacher_lists_is_kept_as_it_is(self):
+        table = self.run_.tables()[0]
+        with patch("_miai_teacher_log_fixtures._keeps_a_wait", lambda *_: True):
+            run = self._asked(table)
+        identity = tr._json_digest(run.teacher().to_document())
+        with run.raws([table]) as raws:
+            found, _ = td.taught(table, raws, run.answers, identity)
+        self.assertEqual([t for t in found if t.supplied], [])
+        # The used-up riichi is there, and its tiles are all in the record.
+        riichi = [t for t in found if t.declarations]
+        used = [t for t in riichi if td._used_up(t.decision, t.declarations)]
+        self.assertTrue(used)
+
+    def test_a_tile_lost_with_its_mark_is_not_even_saved(self):
+        table, [part] = next(
+            (t, part)
+            for t in self.run_.tables()
+            if (
+                part := [
+                    a
+                    for a in self._answers(t)
+                    if td.left_out(a["supplied"], a["declarations"]) == "part"
+                ]
+            )
+        )
+        whole = teacher.SeatAnswers.to_document
+
+        def lost(found, **names):
+            document = whole(found, **names)
+            for a in document["answers"]:
+                a["declarations"] = [
+                    x for x in a["declarations"] if x[0] not in a["supplied"]
+                ]
+                a["supplied"] = []
+            return document
+
+        run = replace(self.run_, out=Path(tempfile.mkdtemp(dir=self.root)))
+        run.answers.mkdir()
+        with (
+            patch.object(teacher.SeatAnswers, "to_document", lost),
+            run.raws([table]) as raws,
+        ):
+            self.assertStop("not all the legal", tr.ask, run, [table], raws, set())
+        gid = table.game.game_id
+        self.assertFalse(td.answer_path(run.answers, gid, 0).exists())
+        note = td.load_json(td.stop_path(run.answers, gid, 0))
+        self.assertEqual((note["game_id"], note["seat"]), (gid, 0))
+        context = note["context"]
+        for name in ("line", "round_ordinal", "prefix_event_index"):
+            self.assertEqual(context[name], part[name])
+        self.assertEqual(context["event_index"], part["prefix_event_index"])
+        whole_ids = [i for i, _ in part["declarations"]]
+        self.assertEqual(context["declarations"], whole_ids)
+        self.assertEqual(context["supplied"], [])
+        kept = [x for x in part["declarations"] if x[0] not in part["supplied"]]
+        self.assertEqual(context["recorded"], kept)
+        self.assertIn("reach_dahai", context["answer"])
+
+    def test_a_tile_recorded_twice_is_twice_in_the_note(self):
+        tiles = [SimpleNamespace(declarations=(), line=SimpleNamespace(event_index=7))]
+        answer = {
+            "line": 0,
+            "round_ordinal": 1,
+            "prefix_event_index": 7,
+            "declarations": [[3, 0.0], [3, 0.0]],
+            "supplied": [3],
+        }
+        with self.assertRaises(Stop) as caught:
+            td._require_whole(
+                {"answers": [answer]}, SimpleNamespace(steps=tiles), [("", "raw")]
+            )
+        self.assertEqual(caught.exception.context["recorded"], [[3, 0.0], [3, 0.0]])
+
+    def _answers(self, table) -> list[dict]:
+        run = self._asked(table)
+        path = td.answer_path(run.answers, table.game.game_id, 0)
+        return td.load_json(path)["answers"]
+
+    def _seat_run(self, change=lambda *_: None, launch=None) -> tr.Run:
+        @contextmanager
+        def changed(script):
+            bot = FakeLogTeacher(script, change=change)
+            bot.finish = lambda: None
+            yield bot
+
+        out = Path(tempfile.mkdtemp(dir=self.root)) / "out-seat"
+        return replace(self.run_, out=out, launch=launch or changed)
+
+    def test_the_seat_before_the_run(self):
+        run = self._seat_run()
+        found = tr.step(run, tr.SEAT)
+        self.assertEqual((found["seats"], found["left_out"]), (1, 1))
+        self.assertEqual(found["target"], run.target_pin)
+        self.assertEqual(found["identities"]["bot"], run.pins.bot)
+        named = json.loads(run.target.read_bytes())[0]
+        self.assertNotIn(named[1], json.dumps(found))  # the record names no game
+        self.assertEqual(len(list(run.answers.glob("*.json"))), 1)
+        with self.assertRaises(FileExistsError):  # its folder is the latch
+            tr.step(run, tr.SEAT)
+        # Its output is not the run's: nothing of the run can go on from it.
+        self.assertStop("check is not done", tr.step, run, "restore")
+
+    def test_a_seat_that_does_not_differ_as_expected_stops(self):
+        named = json.loads(self.run_.target.read_bytes())[0]
+
+        def whole(step, answer):
+            """The teacher lists the riichi after all."""
+            if step.line.event_index == named[4]:
+                pai = step.line.event["pai"]
+                tile = {
+                    "type": "reach_dahai",
+                    "actor": 0,
+                    "pai": pai,
+                    "tsumogiri": True,
+                }
+                last = answer["top_k"][-1]
+                answer["top_k"].append(
+                    last | {"action_id": 999, "mjai": tile, "prob": 0}
+                )
+
+        def another(step, answer):
+            """Something else is missing at the same turn."""
+            if step.line.event_index == named[4]:
+                answer["top_k"][0]["prob"] += answer["top_k"].pop()["prob"]
+
+        run = self._seat_run(whole)
+        self.assertStop("does not differ as expected", tr.step, run, tr.SEAT)
+        self.assertFalse((run.out / "step-seat.json").exists())
+        run = self._seat_run(another)
+        with self.assertRaisesRegex(TeacherStop, "action_mismatch"):
+            tr.step(run, tr.SEAT)
+        self.assertEqual(len(list(run.answers.glob("*.stop.json"))), 1)
+        for change, text in (
+            ({"target_pin": "0" * 64}, "not the seat that was fixed"),
+            ({"target": self._moved(named)}, "does not differ as expected"),
+        ):
+            pin = {}
+            if "target" in change:
+                pin["target_pin"] = sha256(change["target"].read_bytes()).hexdigest()
+            run = replace(self._seat_run(), **change, **pin)
+            self.assertStop(text, tr.step, run, tr.SEAT)
+
+    def _moved(self, named) -> Path:
+        path = Path(tempfile.mkdtemp(dir=self.root)) / "target.json"
+        path.write_text(json.dumps([[*named[:4], named[4] + 1, *named[5:]]]))
+        return path
 
     def test_python_cannot_reach_a_network(self):
         job = SPAWN.Process(target=_reach_out)

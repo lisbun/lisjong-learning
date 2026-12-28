@@ -5,7 +5,8 @@
 STEP is one of `check`, `restore`, `ask-first`, `ask-rest`, `learn`, `select`, `verify`,
 in this order; `scripts.t1b_launch` starts them and watches time and memory. A step
 writes its record last and never runs twice. Every failure is final. SELECT is opened by
-`select` alone, after `learn` froze every model. See docs/t1b-teacher-b.md.
+`select` alone, after `learn` froze every model. `seat` is not one of them: it asks one
+TRAIN seat before the run, into an output of its own. See docs/t1b-teacher-b.md.
 """
 
 import argparse
@@ -42,7 +43,8 @@ from scripts.compare_s2 import cgroup_peak, own_cgroup
 from scripts.diagnose_ukeire import _git
 
 STEPS = ("check", "restore", "ask-first", "ask-rest", "learn", "select", "verify")
-SCHEMA = "lisjong-learning-t1b-v1"
+SEAT = "seat"
+SCHEMA = "lisjong-learning-t1b-v2"
 PYTHON, TORCH, RIICHIENV = "3.14.7", "2.13.0+cpu", "0.4.12"
 FROZEN, OPENED = "frozen.json", "select-opened.json"
 KANS = frozenset({"ankan", "kakan", "daiminkan"})
@@ -72,6 +74,9 @@ class Run:
     # The fixture's teacher: a function that takes a script. None is the real sandbox.
     launch: object = None
     confined: bool = True
+    # The file that names the seat of `seat`, and its SHA-256.
+    target: Path | None = None
+    target_pin: str = tp.SEAT_TARGET
 
     @property
     def answers(self) -> Path:
@@ -222,8 +227,8 @@ def restore(run: Run) -> dict:
     }
 
 
-def ask(run: Run, tables, raws, twice) -> dict:
-    """The teacher on whole tables. Nothing of it may be left behind."""
+def ask_scripts(run: Run, scripts, twice) -> dict:
+    """The teacher on whole seats. Nothing of it may be left behind."""
     bot = run.teacher()
     launch = run.launch
     if launch is None:
@@ -240,10 +245,15 @@ def ask(run: Run, tables, raws, twice) -> dict:
         reply_seconds=bot.limits.reply_seconds,
         workers=run.config.limits.workers,
     )
-    scripts = ((t.game.game_id, td.script_of(t, raws)) for t in tables)
     found = asker.tables(scripts, twice)
     if run.launch is None and teacher_units(os.getpid()):
         raise Stop("a teacher is still there")
+    return found
+
+
+def ask(run: Run, tables, raws, twice) -> dict:
+    scripts = ((t.game.game_id, td.script_of(t, raws)) for t in tables)
+    found = ask_scripts(run, scripts, twice)
     games = [t.game.game_id for t in tables]
     return found | {"files": td.answers_digest(run.answers, games)}
 
@@ -286,7 +296,50 @@ def _ask_train(run: Run, first: bool) -> dict:
     return found
 
 
+def seat(run: Run) -> dict:
+    """One TRAIN seat, before the run: the teacher leaves out exactly the riichi of the
+    named turn, whose waits are used up, and passes every check elsewhere."""
+    found = identities(run)
+    named = run.target.read_bytes()
+    if sha256(named).hexdigest() != run.target_pin:
+        raise Stop("this is not the seat that was fixed")
+    [[_, gid, number, _, index, *_]] = json.loads(named)
+    [table] = [t for t in run.tables() if t.game.game_id == gid]
+    with run.raws([table]) as raws:
+        game = td.script_of(table, raws)
+    run.answers.mkdir()
+    asked = ask_scripts(run, [(gid, replace(game, seats=(game.seats[number],)))], set())
+    answers = td.saved(run.answers, gid, number, found["bot"]).values()
+    left = [
+        (a["prefix_event_index"], td.left_out(a["supplied"], a["declarations"]))
+        for a in answers
+        if a["supplied"]
+    ]
+    if left != [(index, "all")]:
+        raise Stop("the teacher does not differ as expected; the run must not start")
+    return {"identities": found, "target": run.target_pin, "left_out": 1, **asked}
+
+
 # -- learning --------------------------------------------------------------------------
+
+
+def _left(gid: str, found) -> list[tuple]:
+    return [(gid, t.left_out, t.families) for t in found if t.left_out]
+
+
+def counted_left(items: list[tuple], scope: ts.Scope) -> dict:
+    """The turns whose riichi got a zero: all, those of a network, and their tables."""
+    out = {}
+    for kind in td.LEFT_OUT:
+        mine = [(gid, families) for gid, k, families in items if k == kind]
+        inside = [gid for gid, families in mine if scope.head(families) is not None]
+        out[kind] = {
+            "decisions": len(mine),
+            "tables": len({gid for gid, _ in mine}),
+            "of_a_network": len(inside),
+            "tables_of_a_network": len(set(inside)),
+        }
+    return out
 
 
 def _families(job):
@@ -294,7 +347,8 @@ def _families(job):
     with run.raws([table]) as raws:
         found, unresolved = td.taught(table, raws, run.answers, identity)
     gid = table.game.game_id
-    return [(gid, t.families, t.chosen_family) for t in found], unresolved
+    rows = [(gid, t.families, t.chosen_family) for t in found]
+    return rows, unresolved, _left(gid, found)
 
 
 def _encode(job):
@@ -389,10 +443,12 @@ def learn(run: Run) -> dict:
     plan, train = run.config.plan, run.tables()
     identity = _json_digest(run.teacher().to_document())
     same_answers(run, "ask-first", "ask-rest")
-    decisions, unresolved = [], 0
-    for found, missed in pool(run, _families, ((run, t, identity) for t in train)):
+    decisions, unresolved, left = [], 0, []
+    jobs = ((run, t, identity) for t in train)
+    for found, missed, some in pool(run, _families, jobs):
         decisions += found
         unresolved += missed
+        left += some
     scope = ts.decide(decisions, unresolved, plan)
     td.create_json(run.out / "scope.json", {"kept": scope.kept, "rounds": scope.rounds})
     if not scope.heads:
@@ -488,6 +544,7 @@ def learn(run: Run) -> dict:
     return {
         "decisions": counts,
         "unresolved": unresolved,
+        "riichi_left_out": counted_left(left, scope),
         "rust_difference": gap,
         "frozen": digest,
     }
@@ -575,7 +632,7 @@ def _restore_select(job) -> dict:
         return td.same_as_s2(table, raws, saved)
 
 
-def _score(job) -> tuple[list[dict], float]:
+def _score(job) -> tuple[list[dict], float, list[tuple]]:
     """Every model and the parent on one table; PyTorch and Rust must agree."""
     run, table, fixed = job
     scope = ts.Scope(tuple(fixed["kept"]), ())
@@ -602,7 +659,7 @@ def _score(job) -> tuple[list[dict], float]:
             for row, values in zip(rows, scores, strict=True):
                 row["scores"][model] = values
         out += rows
-    return out, gap
+    return out, gap, _left(table.game.game_id, found)
 
 
 def select(run: Run) -> dict:
@@ -625,16 +682,18 @@ def select(run: Run) -> dict:
     if asked["seats"] != tp.SEATS * len(tables):
         raise Stop("not every seat was asked")
     jobs = [(run, t, found) for t in tables]
-    lines, gap = [], 0.0
-    for rows, largest in pool(run, _score, jobs):
+    lines, gap, left = [], 0.0, []
+    for rows, largest, some in pool(run, _score, jobs):
         lines += [json.dumps(r, sort_keys=True).encode() + b"\n" for r in rows]
         gap = max(gap, largest)
+        left += some
     td.create(run.out / "scores.jsonl.gz", gzip.compress(b"".join(lines), 6, mtime=0))
     td.create_json(run.out / "result.json", judge(run, frozen(run)))
     return {
         "asked": asked,
         **totals,
         "decisions": len(lines),
+        "riichi_left_out": counted_left(left, ts.Scope(tuple(found["kept"]), ())),
         "rust_difference": gap,
     }
 
@@ -663,33 +722,31 @@ def verify(run: Run) -> dict:
     encoded = (run.out / "result.json").read_bytes()
     if json.dumps(judge(run, found), sort_keys=True).encode() != encoded:
         raise Stop("the result does not follow from the saved decisions")
-    seats = {}
-    with gzip.open(run.out / "scores.jsonl.gz") as handle:
-        for line in handle:
-            d = json.loads(line)
-            key = d["table"], d["seat"]
-            if key not in seats:
-                seats[key] = td._saved(run.answers, *key, found["teacher"])
-            answer = seats[key][d["round"], d["prefix"]]
-            shares = [list(x) for x in zip(d["ids"], d["target"], strict=True)]
-            if (
-                sorted(answer["probabilities"]) != shares
-                or answer["chosen"] != d["teacher"]
-            ):
-                raise Stop("a scored decision differs from the saved answer")
     # Every seat that had to be asked, not only those with a scored decision.
     games = [g for part in asked_tables(run).values() for g in part]
     files = td.answer_files(run.answers, games)
     if {p.name for p in run.answers.iterdir()} != {p.name for p in files}:
         raise Stop("the answers are not those of every seat")
     same_answers(run, "ask-first", "ask-rest", "select")
+    select = set(asked_tables(run)["select"])
+    seats = {}
     for gid in games:
-        for seat in range(tp.SEATS):
-            td._saved(run.answers, gid, seat, found["teacher"])
-            path = td.answer_path(run.answers, gid, seat)
-            text = gzip.decompress(path.with_suffix(".lines.gz").read_bytes())
-            if sha256(text).hexdigest() != td.load_json(path)["transcript_sha256"]:
-                raise Stop("a transcript differs from its answers")
+        for number in range(tp.SEATS):
+            answers = td.saved(run.answers, gid, number, found["teacher"])
+            if gid in select:
+                seats[gid, number] = answers
+    with gzip.open(run.out / "scores.jsonl.gz") as handle:
+        for line in handle:
+            d = json.loads(line)
+            answer = seats[d["table"], d["seat"]][d["round"], d["prefix"]]
+            shares = [list(x) for x in zip(d["ids"], d["target"], strict=True)]
+            if (
+                sorted(answer["probabilities"]) != shares
+                or answer["chosen"] != d["teacher"]
+                or d.get("left_out")
+                != td.left_out(answer["supplied"], answer["declarations"])
+            ):
+                raise Stop("a scored decision differs from the saved answer")
     return {"result": sha256(encoded).hexdigest(), "seats": tp.SEATS * len(games)}
 
 
@@ -702,8 +759,9 @@ def output_bytes(out: Path) -> int:
 
 def step(run: Run, name: str) -> dict:
     """The steps before it are done, and it was not started before."""
-    at = STEPS.index(name)
-    missing = [s for s in STEPS[:at] if not (run.out / f"step-{s}.json").is_file()]
+    order = (SEAT,) if name == SEAT else STEPS
+    at = order.index(name)
+    missing = [s for s in order[:at] if not (run.out / f"step-{s}.json").is_file()]
     if missing:
         raise Stop(f"{missing[0]} is not done")
     if not at:
@@ -724,6 +782,7 @@ def step(run: Run, name: str) -> dict:
         "learn": learn,
         "select": select,
         "verify": verify,
+        SEAT: seat,
     }[name](run)
     size = output_bytes(run.out)
     if size + run.config.limits.record_bytes > run.config.limits.output_bytes:
@@ -740,12 +799,13 @@ def step(run: Run, name: str) -> dict:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("step", choices=STEPS)
+    p.add_argument("step", choices=(*STEPS, SEAT))
     for name in ("source", "s2_result", "t0_records", "bot", "worker", "out"):
         p.add_argument(name, type=Path)
     for pin in ("learning", "arena", "lisjong", "bot", "worker"):
         p.add_argument(f"--{pin}-pin", required=True)
     p.add_argument("--frozen-pin", help="for select and verify: the record of learn")
+    p.add_argument("--target", type=Path, help="for seat: the file that names it")
     return p
 
 
@@ -763,6 +823,7 @@ def main(argv=None) -> int:
         args.out.resolve(),
         pins,
         args.frozen_pin,
+        target=args.target,
     )
     print(json.dumps(step(run, args.step)))
     return 0
