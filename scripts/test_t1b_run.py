@@ -557,12 +557,15 @@ class PartsTest(Case):
         self.assertTrue(used)
 
     def test_a_tile_lost_with_its_mark_is_not_even_saved(self):
-        table = next(
-            t
+        table, [part] = next(
+            (t, part)
             for t in self.run_.tables()
-            if any(
-                td.left_out(a["supplied"], a["declarations"]) == "part"
-                for a in self._answers(t)
+            if (
+                part := [
+                    a
+                    for a in self._answers(t)
+                    if td.left_out(a["supplied"], a["declarations"]) == "part"
+                ]
             )
         )
         whole = teacher.SeatAnswers.to_document
@@ -585,7 +588,33 @@ class PartsTest(Case):
             self.assertStop("not all the legal", tr.ask, run, [table], raws, set())
         gid = table.game.game_id
         self.assertFalse(td.answer_path(run.answers, gid, 0).exists())
-        self.assertTrue(td.stop_path(run.answers, gid, 0).exists())
+        note = td.load_json(td.stop_path(run.answers, gid, 0))
+        self.assertEqual((note["game_id"], note["seat"]), (gid, 0))
+        context = note["context"]
+        for name in ("line", "round_ordinal", "prefix_event_index"):
+            self.assertEqual(context[name], part[name])
+        self.assertEqual(context["event_index"], part["prefix_event_index"])
+        whole_ids = [i for i, _ in part["declarations"]]
+        self.assertEqual(context["declarations"], whole_ids)
+        self.assertEqual(context["supplied"], [])
+        kept = [x for x in part["declarations"] if x[0] not in part["supplied"]]
+        self.assertEqual(context["recorded"], kept)
+        self.assertIn("reach_dahai", context["answer"])
+
+    def test_a_tile_recorded_twice_is_twice_in_the_note(self):
+        tiles = [SimpleNamespace(declarations=(), line=SimpleNamespace(event_index=7))]
+        answer = {
+            "line": 0,
+            "round_ordinal": 1,
+            "prefix_event_index": 7,
+            "declarations": [[3, 0.0], [3, 0.0]],
+            "supplied": [3],
+        }
+        with self.assertRaises(Stop) as caught:
+            td._require_whole(
+                {"answers": [answer]}, SimpleNamespace(steps=tiles), [("", "raw")]
+            )
+        self.assertEqual(caught.exception.context["recorded"], [[3, 0.0], [3, 0.0]])
 
     def _answers(self, table) -> list[dict]:
         run = self._asked(table)

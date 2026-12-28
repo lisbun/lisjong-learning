@@ -202,8 +202,7 @@ class Asker:
                 bot.finish()
             path = answer_path(self._folder, game_id, script.seat)
             document = found.to_document(game_id=game_id, teacher=self._identity)
-            for answer in document["answers"]:
-                require_declarations(answer, script.steps[answer["line"]].declarations)
+            _require_whole(document, script, found.transcript)
             create_json(path, document)
             lines = json.dumps(found.transcript).encode("ascii")
             create(path.with_suffix(".lines.gz"), gzip.compress(lines, 6, mtime=0))
@@ -343,6 +342,26 @@ def require_declarations(answer: dict, legal: Iterable[DiscardAction]) -> None:
         map(encode_action, legal)
     ):
         raise Stop("the declaration tiles are not all the legal ones")
+
+
+def _require_whole(document: dict, script: teacher.SeatScript, transcript) -> None:
+    """Before the answers of a seat are saved. A STOP says where, and what differs."""
+    for answer in document["answers"]:
+        step = script.steps[answer["line"]]
+        try:
+            require_declarations(answer, step.declarations)
+        except Stop as error:
+            error.context = {
+                "line": answer["line"],
+                "event_index": step.line.event_index,
+                "round_ordinal": answer["round_ordinal"],
+                "prefix_event_index": answer["prefix_event_index"],
+                "declarations": [encode_action(a) for a in step.declarations],
+                "recorded": answer["declarations"],
+                "supplied": answer["supplied"],
+                "answer": transcript[answer["line"]][1],
+            }
+            raise
 
 
 def saved(folder: Path, game_id: str, seat: int, identity: str) -> dict:
