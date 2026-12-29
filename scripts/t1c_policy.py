@@ -337,8 +337,18 @@ def _whole(item: object) -> bool:
     )
 
 
-def read_log(document: object, *, seat: int, participant: Mapping, compare: bool):
-    """The decisions of a saved log. The other arguments come from the plan."""
+@dataclass(frozen=True)
+class SavedLog:
+    """What `read_log` checked: the decisions, and the participant that made them."""
+
+    participant: str
+    decisions: tuple[Mapping, ...]
+
+
+def read_log(
+    document: object, *, seat: int, participant: Mapping, compare: bool
+) -> SavedLog:
+    """A saved log. The other arguments come from the plan."""
     if (
         type(document) is not dict
         or set(document) != {"decisions", "participant", "schema", "seat"}
@@ -353,7 +363,7 @@ def read_log(document: object, *, seat: int, participant: Mapping, compare: bool
         raise PolicyStop("the log is not whole")
     if any(("parent" in item) is not compare for item in found if "head" in item):
         raise PolicyStop("the parent was asked in another way")
-    return found
+    return SavedLog(_text(participant), tuple(found))
 
 
 def _text(value: object) -> str:
@@ -362,23 +372,29 @@ def _text(value: object) -> str:
 
 def replay(
     decisions: Iterable[tuple[DecisionContext, InternalAction]],
-    log: Sequence[Mapping],
+    log: SavedLog,
     policy: Callable[[], NetworkPolicy],
 ) -> int:
     """Decide again from the saved observations. Every value of the log must return.
 
     `decisions` are those of the game record, with the action that the engine applied;
-    `log` is what `read_log` returned. Returns how many a network decided.
+    `log` is what `read_log` returned. The policy that decides here must itself be the
+    participant of the log, both models included: another one may choose the same.
+    Returns how many a network decided.
     """
     fresh, count = policy(), 0
+    if _text(fresh.participant) != log.participant:
+        raise PolicyStop("another model or version than that of the log")
     for decision, applied in decisions:
         if execute_policy(fresh, decision) != applied:
             raise PolicyStop(f"decision {count}: another action than in the game")
         count += 1
-    again = fresh.log
-    if len(again) != len(log):
-        raise PolicyStop(f"{len(log)} decisions in the log, {len(again)} in the game")
-    for index, (one, other) in enumerate(zip(again, log, strict=True)):
+    if _text(fresh.participant) != log.participant:
+        raise PolicyStop("the models changed while they decided")
+    again, saved = fresh.log, log.decisions
+    if len(again) != len(saved):
+        raise PolicyStop(f"{len(saved)} decisions saved, {len(again)} in the game")
+    for index, (one, other) in enumerate(zip(again, saved, strict=True)):
         if _text(one) != _text(other):
             raise PolicyStop(f"decision {index}: not what was saved")
     return sum("head" in item for item in again)

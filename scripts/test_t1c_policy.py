@@ -168,10 +168,11 @@ class GamesTest(unittest.TestCase):
         reasons, heads, chosen = Counter(), Counter(), Counter()
         for (_, models), (records, policies) in self.played.items():
             for record, policy in zip(records, policies, strict=True):
-                log = self._through_json(record.seat, policy)
+                saved = self._through_json(record.seat, policy)
+                log = saved.decisions
                 self.assertEqual(len(log), len(record.decisions))
                 pairs = [(d.decision, d.chosen) for d in record.decisions]
-                count = tp.replay(pairs, log, lambda m=models: new_policy(m))
+                count = tp.replay(pairs, saved, lambda m=models: new_policy(m))
                 self.assertEqual(count, sum("head" in item for item in log))
                 for item, own in zip(log, record.decisions, strict=True):
                     reasons[item.get("reason")] += 1
@@ -200,6 +201,8 @@ class GamesTest(unittest.TestCase):
         records, policies = self.played[self.games[0]]
         pairs = [(d.decision, d.chosen) for d in records[0].decisions]
         log = policies[0].log
+        saved = self._through_json(0, policies[0])
+        self.assertEqual(list(saved.decisions), log)
         at = next(i for i, item in enumerate(log) if "head" in item)
         parent = next(i for i, item in enumerate(log) if "reason" in item)
         other = next(i for i in log[at]["ids"] if i != log[at]["chosen"])
@@ -218,7 +221,7 @@ class GamesTest(unittest.TestCase):
             changes[f"{index} {name}"] = changed
         for name, changed in changes.items():
             with self.subTest(name=name), self.assertRaises(tp.PolicyStop):
-                tp.replay(pairs, changed, new_policy)
+                tp.replay(pairs, replace(saved, decisions=tuple(changed)), new_policy)
         decision, _ = pairs[at]
         different = next(a for a in decision.legal_actions if a != pairs[at][1])
         applied = [*pairs[:at], (decision, different), *pairs[at + 1 :]]
@@ -227,14 +230,14 @@ class GamesTest(unittest.TestCase):
             ("the parent asked too", lambda: new_policy(compare=True)),
         ):
             with self.subTest(name=name), self.assertRaises(tp.PolicyStop):
-                tp.replay(pairs, log, given)
+                tp.replay(pairs, saved, given)
         for name, given in (
             ("a lost decision", pairs[1:]),
             ("another applied action", applied),
             ("a decision twice", [pairs[0], *pairs]),
         ):
             with self.subTest(name=name), self.assertRaises(tp.PolicyStop):
-                tp.replay(given, log, new_policy)
+                tp.replay(given, saved, new_policy)
 
     def test_another_process_decides_the_same(self):
         records, policies = self.played[self.games[0]]
@@ -509,6 +512,64 @@ class DeclarationTest(unittest.TestCase):
             execute_policy(new_policy(1), tile)  # a tile without its riichi
 
 
+class ReplayedModelTest(unittest.TestCase):
+    """One decision of the turn network, so the other model cannot change anything."""
+
+    @classmethod
+    def setUpClass(cls):
+        records, policies = play("calls", 0)
+        cls.pair, cls.item = next(
+            ((own.decision, own.chosen), item)
+            for record, policy in zip(records, policies, strict=True)
+            for own, item in zip(record.decisions, policy.log, strict=True)
+            if item.get("head") == "turn"
+        )
+
+    @staticmethod
+    def _policy(files, kind=tp.NetworkPolicy):
+        return kind(
+            tp.Models(files, digests(files)),
+            PlacementAwareSpeedCallPolicy(),
+            wall=tp.Wall.LIVE,
+            parent_document=PARENT,
+            compare=False,
+        )
+
+    def _saved(self, files):
+        policy = self._policy(files)
+        document = tp.log_document(0, policy.participant, [self.item])
+        given = {"participant": policy.participant, "compare": False}
+        return tp.read_log(document, seat=0, **given)
+
+    def test_another_model_that_decides_the_same_is_refused(self):
+        files = model_files(0)
+        other = {**files, "response": model_files(1)["response"]}
+        for given in (files, other):
+            # The same decision is saved for both, and each returns with its own models.
+            count = tp.replay(
+                [self.pair], self._saved(given), lambda g=given: self._policy(g)
+            )
+            self.assertEqual(count, 1)
+        for saved, used in ((files, other), (other, files)):
+            with self.assertRaisesRegex(tp.PolicyStop, "another model"):
+                tp.replay(
+                    [self.pair], self._saved(saved), lambda u=used: self._policy(u)
+                )
+
+    def test_a_model_that_changes_meanwhile_is_refused(self):
+        class Changing(tp.NetworkPolicy):
+            def choose_action(self, decision):
+                chosen = super().choose_action(decision)
+                self._models._weights["response"]["bias"][0] += 1
+                return chosen
+
+        files = model_files(0)
+        with self.assertRaisesRegex(tp.PolicyStop, "changed"):
+            tp.replay(
+                [self.pair], self._saved(files), lambda: self._policy(files, Changing)
+            )
+
+
 class ModelsTest(unittest.TestCase):
     def test_only_the_fixed_files_are_read(self):
         files, others = model_files(0), model_files(1)
@@ -545,7 +606,7 @@ class ModelsTest(unittest.TestCase):
         execute_policy(policy, decision)
         good = tp.log_document(1, policy.participant, policy.log)
         given = {"seat": 1, "participant": policy.participant, "compare": True}
-        self.assertEqual(tp.read_log(good, **given), policy.log)
+        self.assertEqual(list(tp.read_log(good, **given).decisions), policy.log)
         for changes in (
             {"seat": 0},
             {"compare": False},
