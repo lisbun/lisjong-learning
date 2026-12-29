@@ -176,9 +176,9 @@ class Round:
     back: Back | None = None
 
 
-def segments(blocks: int) -> list[int]:
-    full, rest = divmod(blocks, SEGMENT_BLOCKS)
-    return [SEGMENT_BLOCKS] * full + [rest] * bool(rest)
+def segments(blocks: int, size: int = SEGMENT_BLOCKS) -> list[int]:
+    full, rest = divmod(blocks, size)
+    return [size] * full + [rest] * bool(rest)
 
 
 def turns(blocks: int) -> int:
@@ -275,10 +275,10 @@ def main_left(
     return [*left, _seconds(verdict) * blocks / SCREENING_BLOCKS]
 
 
-def blocks_for(deviation: float) -> int:
+def blocks_for(deviation: float, least: int = 200, most: int = 500) -> int:
     """K of the main comparison: 7.84 SD² / 9, rounded up, within 200 and 500."""
     exact = Fraction(_seconds(deviation))
-    return min(500, max(200, ceil(Fraction(784, 100) * exact * exact / 9)))
+    return min(most, max(least, ceil(Fraction(784, 100) * exact * exact / 9)))
 
 
 def may_start(used: float, left: Sequence[float], limit: float) -> bool:

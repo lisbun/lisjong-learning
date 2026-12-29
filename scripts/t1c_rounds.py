@@ -24,7 +24,7 @@ from lisjong_arena.heuristic_candidate_engine_aabb.kyoku_record import (
     canonical_line,
     placement_roles,
 )
-from lisjong_arena.miai_teacher import own_games
+from lisjong_arena.miai_teacher import own_games, stable_games
 from lisjong_arena.miai_teacher.block import PLACEMENTS, ROLE_POLICY
 from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.log_answers import analyzing
@@ -48,6 +48,11 @@ PLAN_SCHEMA = "lisjong-155-t1c-asking-plan-v1"
 SETS, VERDICT, COMPARISON, TIMES = (
     f"lisjong-155-t1c-{name}-v1" for name in ("sets", "verdict", "comparison", "times")
 )
+# Of the comparison with Stable (`t1c_stable`), which shares the root and the journal.
+STABLE_VERDICT = "lisjong-155-t1c-stable-verdict-v1"
+DIAGNOSTICS = "lisjong-155-t1c-diagnostics-v1"
+_AS_IT_IS = (tg.LOGS_SCHEMA, tt.ANSWERS_SCHEMA, SETS, VERDICT, COMPARISON)
+_AS_IT_IS += (STABLE_VERDICT, DIAGNOSTICS)
 MEASURE, REPEAT = "measure", "repeat-m0"
 FIRST, SECOND = 1, 2  # asking, or playing in `measure`
 
@@ -213,9 +218,11 @@ def canonical(data: bytes) -> bytes:
     schema = _schema(data)
     if schema == own_games.SCHEMA:
         return own_games.comparable(data)
+    if schema == stable_games.SCHEMA:
+        return stable_games.comparable(data)
     if schema == TIMES:
         return _json({**json.loads(data), "seconds": None})
-    if schema in (tg.LOGS_SCHEMA, tt.ANSWERS_SCHEMA, SETS, VERDICT, COMPARISON):
+    if schema in _AS_IT_IS:
         return data
     raise ValueError("an unknown result")
 
@@ -320,6 +327,16 @@ def state(run: Run) -> State:
         if not more:
             break
     return now(None)
+
+
+def confirmations(run: Run) -> str:
+    """`State.after` from the confirmations alone, without reading any result.
+
+    `state` has to have accepted them once. A changed or missing one shows here.
+    """
+    halves = [f(n) for n in range(1, plan.ROUNDS + 1) for f in (front, back)]
+    paths = [(s, run.root / s / "confirmed.json") for s in (MEASURE, REPEAT, *halves)]
+    return _digest([[s, store.digest(p.read_bytes())] for s, p in paths if p.exists()])
 
 
 def _candidates(run: Run, number: int, one: store.Attempt) -> frozenset[plan.Key]:

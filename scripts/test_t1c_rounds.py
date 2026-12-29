@@ -277,6 +277,11 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(at.models, self.first.models)
         self.assertEqual(at.learned, self.first.learned)
         self.assertEqual(verdict["models"], self.first.models[1])
+        # What the comparison with Stable is bound to.
+        self.assertEqual(rounds.confirmations(run), at.after)
+        other = copied(run, "without-one")
+        (other.root / "measure" / "confirmed.json").unlink()
+        self.assertNotEqual(rounds.confirmations(other), at.after)
         with self.assertRaises(ValueError):
             store.begin(
                 run.root,
