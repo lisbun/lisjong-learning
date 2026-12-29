@@ -405,6 +405,70 @@ class RoundsTest(unittest.TestCase):
         with self.assertRaises(rounds.RoundStop):  # an attempt of before
             rounds.perform(self.before_back, self.stopped)
 
+    def _until(self, count: int) -> rounds.Run:
+        """The same stage right after so many segments were confirmed."""
+        run = copied(self.run_, f"until-{count}-{time.monotonic_ns()}")
+        names = [said["segment"] for said in self.said]
+        kept = [a for a in store.journal(run.root) if a.segment in names[:count]]
+        for path in (run.root / "journal").iterdir():
+            if int(path.stem) > len(kept):
+                path.unlink()
+        for name in names[count:]:
+            shutil.rmtree(run.root / name)
+        return run
+
+    def _other_plans(self, run) -> list[rounds.Run]:
+        sealed, sizes = run.plan, run.plan.sizes
+        return [
+            replace(run, plan=replace(sealed, **change))
+            for change in (
+                {"rounds": (*ROUNDS[:2], (930, 932))},  # not used by any result yet
+                {"sizes": replace(sizes, epochs={"turn": 2, "response": 3})},
+            )
+        ]
+
+    def test_no_result_of_another_plan_is_taken_over(self):
+        names = [said["segment"] for said in self.said]
+        for count in range(1, len(names) + 1):
+            run = self._until(count)
+            with self.subTest(count=count):
+                following = [*names, "round-2-back"][count]
+                self.assertEqual(rounds.state(run).next, following)
+                one = begin(run)  # the same plan goes on, also in a retry
+                self.assertTrue(one.first)
+                self.assertFalse(begin(run).first)
+                self.assertEqual(rounds.state(run).next, following)
+                for other in self._other_plans(run):
+                    with self.assertRaisesRegex(rounds.RoundStop, "something else"):
+                        rounds.state(other)
+                    with self.assertRaisesRegex(rounds.RoundStop, "something else"):
+                        rounds.perform(other, one)
+        # Also when nothing follows any more.
+        run, _, at = self.ends[False]
+        self.assertIsNone(at.next)
+        with mock.patch.object(plan, "better", lambda *_: False):
+            self.assertIsNone(rounds.state(run).next)
+            for other in self._other_plans(run):
+                with self.assertRaisesRegex(rounds.RoundStop, "something else"):
+                    rounds.state(other)
+
+    def test_no_result_of_other_inputs_is_taken_over(self):
+        for count in range(1, 5):
+            run = self._until(count)
+            one = store.journal(run.root)[-1]
+            path = run.root / "journal" / f"{one.number:06d}.json"
+            value = {**json.loads(path.read_bytes()), "inputs": "0" * 64}
+            path.write_bytes(json.dumps(value).encode())
+            changed = store.journal(run.root)[-1]
+            path = run.root / one.segment / "confirmed.json"
+            said = {**json.loads(path.read_bytes()), "attempt_digest": changed.digest}
+            path.write_bytes(json.dumps(said).encode())
+            with self.subTest(count=count):
+                # The store alone finds nothing wrong with it.
+                self.assertEqual(rounds._confirmed(run, one.segment), changed)
+                with self.assertRaisesRegex(rounds.RoundStop, "something else"):
+                    rounds.state(run)
+
     def test_the_plan_names_every_seed_once(self):
         sealed = self.run_.plan
         for change in (

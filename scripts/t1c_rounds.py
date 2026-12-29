@@ -288,10 +288,15 @@ def state(run: Run) -> State:
         return State(tuple(models), learned, tuple(updated), _digest(marks), following)
 
     def done(segment: str) -> store.Attempt | None:
-        one = _confirmed(run, segment)
-        if one is not None:
-            path = run.root / segment / "confirmed.json"
-            marks.append([segment, store.digest(path.read_bytes())])
+        """The attempt that confirmed it, if it was made for this plan and state."""
+        if not (run.root / segment / "confirmed.json").exists():
+            return None
+        one = _last(run, segment)
+        _require_own(run, one, now(segment))  # before `marks` knows the segment
+        if _confirmed(run, segment) != one:
+            raise RoundStop("another attempt was confirmed")
+        path = run.root / segment / "confirmed.json"
+        marks.append([segment, store.digest(path.read_bytes())])
         return one
 
     if done(MEASURE) is None:
@@ -386,6 +391,11 @@ def identity(run: Run, at: State) -> dict[str, str]:
     """`inputs` and `plan` of the attempt that `t1c_store.begin` records."""
     inputs = [at.next, at.after, at.models, at.learned.data]
     return {"inputs": _digest(inputs), "plan": run.plan.digest}
+
+
+def _require_own(run: Run, one: store.Attempt, at: State) -> None:
+    if {"inputs": one.inputs, "plan": one.plan} != identity(run, at):
+        raise RoundStop("the attempt was recorded for something else")
 
 
 # -- in many processes -----------------------------------------------------------------
@@ -811,8 +821,7 @@ def perform(run: Run, one: store.Attempt) -> dict:
     at = state(run)
     if store.journal(run.root)[-1:] != (one,) or one.segment != at.next:
         raise RoundStop("not the attempt of the next segment")
-    if {"inputs": one.inputs, "plan": one.plan} != identity(run, at):
-        raise RoundStop("the attempt was recorded for something else")
+    _require_own(run, one, at)
     _work(run, one).mkdir(parents=True)
     clock = _Clock()
     with run.around():
