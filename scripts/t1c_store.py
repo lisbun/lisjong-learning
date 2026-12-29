@@ -17,6 +17,7 @@ import secrets
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 
 WAITING = ".waiting"
@@ -92,6 +93,18 @@ def _load(path: Path) -> tuple[dict, str]:
     return value, digest(data)
 
 
+def _whole_number(value, least: int) -> bool:
+    return type(value) is int and value >= least  # not True, not 1.0
+
+
+def _amount(value) -> bool:
+    return type(value) in (int, float) and isfinite(value) and value >= 0
+
+
+def _text(value) -> bool:
+    return type(value) is str and bool(value)
+
+
 def _names(folder: Path) -> list[str]:
     """The real names. What still waits for its name was never finished."""
     try:
@@ -125,6 +138,26 @@ class Attempt:
         return root / self.segment / f"attempt-{self.number:06d}"
 
 
+def _attempt(value: dict, own: str = "") -> Attempt:
+    """The one place where a record becomes an attempt. JSON's 1 is not true here."""
+    if value.keys() != _ATTEMPT:
+        raise Broken("an attempt with other fields")
+    one = Attempt(**value, digest=own)
+    if not (
+        _whole_number(one.number, 1)
+        and (one.previous is None or _text(one.previous))
+        and _text(one.segment)
+        and _KEY.fullmatch(one.segment)
+        and type(one.first) is bool
+        and all(map(_text, (one.inputs, one.plan, one.boot)))
+        and _amount(one.used_seconds)
+        and _whole_number(one.stored_bytes, 0)
+        and _amount(one.started)
+    ):
+        raise Broken("an attempt with a value of another kind")
+    return one
+
+
 def journal(root: Path) -> tuple[Attempt, ...]:
     """Every attempt so far, in order and without a gap."""
     found: list[Attempt] = []
@@ -132,16 +165,14 @@ def journal(root: Path) -> tuple[Attempt, ...]:
         if not (match := _NUMBER.fullmatch(name)):
             raise Broken("an unknown file in the journal")
         value, own = _load(root / "journal" / name)
-        if value.keys() != _ATTEMPT:
-            raise Broken("an attempt with other fields")
-        one = Attempt(**value, digest=own)
+        one = _attempt(value, own)
         before = found[-1] if found else None
         if one.number != int(match[1]) or one.number != len(found) + 1:
             raise Broken("the attempts are not numbered one after the other")
         if one.previous != (before and before.digest):
             raise Broken("an attempt does not follow the one before it")
         same = [a for a in found if a.segment == one.segment]
-        if one.first is bool(same):
+        if one.first is not (not same):
             raise Broken("a retry without a first attempt, or a second first one")
         if same and (one.inputs, one.plan) != (same[0].inputs, same[0].plan):
             raise Broken("a retry with other inputs")
@@ -155,7 +186,9 @@ def journal(root: Path) -> tuple[Attempt, ...]:
 
 
 def retries(attempts: Iterable[Attempt]) -> int:
-    return sum(not one.first for one in attempts)
+    """Counted from the segments, not from what the records say about themselves."""
+    segments = [one.segment for one in attempts]
+    return len(segments) - len(set(segments))
 
 
 def begin(root: Path, segment: str, **given) -> Attempt:
@@ -176,6 +209,7 @@ def begin(root: Path, segment: str, **given) -> Attempt:
         **given,
     )
     value = {name: getattr(one, name) for name in _ATTEMPT}
+    _attempt(value)  # refuse it before it is part of the journal
     commit(root / "journal" / f"{one.number:06d}.json", _encode(value))
     again = journal(root)
     if again[:-1] != before or {n: getattr(again[-1], n) for n in _ATTEMPT} != value:
@@ -214,13 +248,10 @@ def save(folder: Path, key: str, data: bytes, canonical: Canonical) -> str:
     return own
 
 
-def inspect(
-    folder: Path, canonical: Canonical, expected: Collection[str], counted: int = 0
-) -> Found:
-    """`counted` is how many results the last tick had seen."""
+def inspect(folder: Path, canonical: Canonical, expected: Collection[str]) -> Found:
+    """What is there, and at least as much as the last tick had counted."""
+    counted = max((tick.counted for tick in ticks(folder)), default=0)
     if not folder.exists():  # stopped right after its record was written
-        if counted:
-            raise Broken("the results are gone")
         return Found({}, {})
     present = set(_names(folder))
     if not present <= {"results", "receipts", "ticks"}:
@@ -240,7 +271,8 @@ def inspect(
             raise Broken(f"a result cannot be read: {type(error).__name__}") from None
         if key in receipts:
             said = {"key": key, "size": len(data), "raw": digest(data)}
-            if _load(folder / "receipts" / key)[0] != {**said, "canonical": own}:
+            receipt = _encode({**said, "canonical": own})
+            if _load(folder / "receipts" / key)[1] != digest(receipt):
                 raise Broken("a result differs from its receipt")
         found[key not in receipts][key] = own
     if len(found[0]) < counted:
@@ -256,6 +288,17 @@ def union(earlier: Iterable[Found]) -> dict[str, str]:
             if known.setdefault(key, own) != own:
                 raise Broken("two attempts disagree")
     return known
+
+
+def finished_before(
+    root: Path, one: Attempt, canonical: Canonical, expected: Collection[str]
+) -> dict[str, str]:
+    """What `one` has to repeat. Read from every earlier attempt of its segment."""
+    return union(
+        inspect(a.folder(root), canonical, expected)
+        for a in journal(root)
+        if a.segment == one.segment and a.number < one.number
+    )
 
 
 def require_known(known: Mapping[str, str], key: str, own: str) -> None:
@@ -281,7 +324,6 @@ def confirm(
     one: Attempt,
     canonical: Canonical,
     expected: Collection[str],
-    known: Mapping[str, str],
 ) -> dict[str, str]:
     """Read everything again, and end the segment with one record."""
     if not expected or len(set(expected)) != len(expected):
@@ -290,6 +332,7 @@ def confirm(
     if attempts[-1:] != (one,):
         raise Broken("not the last attempt")
     results = dict(_whole(root, one, canonical, expected).counted)
+    known = finished_before(root, one, canonical, expected)
     for key, own in known.items():
         if results.get(key) != own:
             raise Broken("the retry differs from an earlier attempt")
@@ -315,6 +358,8 @@ def confirmed(
     mine = [a for a in journal(root) if a.segment == segment]
     if value.keys() != _CONFIRMED or value["segment"] != segment or not mine:
         raise Broken("a confirmation with other fields")
+    if not _whole_number(value["attempt"], 1):
+        raise Broken("a confirmation with a value of another kind")
     if (value["attempt"], value["attempt_digest"]) != (
         mine[-1].number,
         mine[-1].digest,
@@ -322,6 +367,11 @@ def confirmed(
         raise Broken("the confirmation names another attempt")
     if value["results"] != _whole(root, mine[-1], canonical, expected).counted:
         raise Broken("the results differ from the confirmation")
+    known = finished_before(root, mine[-1], canonical, expected)
+    if not _whole_number(value["compared"], 0) or value["compared"] != len(known):
+        raise Broken("the confirmation compared something else")
+    if any(value["results"][key] != own for key, own in known.items()):
+        raise Broken("the results differ from an earlier attempt")
     return value["results"]
 
 
@@ -340,6 +390,21 @@ class Tick:
     healthy: bool  # every process runs and every limit holds
 
 
+def _tick(value: dict) -> Tick:
+    one = Tick(**value)
+    if not (
+        _whole_number(one.sequence, 1)
+        and _amount(one.time)
+        and _amount(one.elapsed)
+        and _whole_number(one.counted, 0)
+        and (one.last is None or _text(one.last))
+        and (one.last is None) is (one.counted == 0)
+        and type(one.healthy) is bool
+    ):
+        raise Broken("a tick with a value of another kind")
+    return one
+
+
 class Ticks:
     """One synced line every ten seconds."""
 
@@ -350,7 +415,7 @@ class Ticks:
 
     def add(self, **given) -> Tick:
         self._sequence += 1
-        one = Tick(self._sequence, **given)
+        one = _tick({"sequence": self._sequence, **given})
         line = _encode({**one.__dict__, "previous": self._previous})
         self._handle.write(line + b"\n")
         self._handle.flush()
@@ -378,7 +443,7 @@ def ticks(folder: Path) -> tuple[Tick, ...]:
             raise Broken("a tick with other fields")
         if value.pop("previous") != previous or value["sequence"] != number:
             raise Broken("the ticks do not follow each other")
-        one = Tick(**value)
+        one = _tick(value)
         if found and (
             one.elapsed < found[-1].elapsed or one.counted < found[-1].counted
         ):

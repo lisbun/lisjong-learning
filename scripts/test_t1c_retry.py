@@ -24,6 +24,8 @@ def seen(count: int, offset: float = 3.0) -> tuple[tr.Seen, ...]:
 
 END = START + 1_000  # the last tick of a hundred
 event = tr.WindowsEvent
+OTHER = ("Service Control Manager", 7001)
+(STANDBY, AWAKE), (ASLEEP, RESUMED) = tr.SLEEPS.items()
 
 POWER = tr.Evidence(
     attempt=1,
@@ -34,28 +36,36 @@ POWER = tr.Evidence(
     ticks=ticks(100),
     seen=seen(100),
     events=(
-        event(7001, START + 50),
+        event(OTHER, START + 50),
         event(tr.BOOT, END + 900),
-        event(41, END + 905),
-        event(6008, END + 910, went_down=END + 4),
+        event(tr.UNCLEAN, END + 905),
+        event(tr.UNEXPECTED, END + 910, went_down=END + 4),
     ),
     left_running=0,
 )
 RESTART = replace(
     POWER,
-    events=(event(1074, END - 20), event(13, END + 5), event(tr.BOOT, END + 40)),
+    events=(
+        event(tr.ASKED_DOWN, END - 20),
+        event(tr.LOG_ENDED, END + 3),
+        event(tr.CONTROLLED, END + 5),
+        event(tr.BOOT, END + 40),
+    ),
 )
 SLEEP = replace(
     POWER,
     ubuntu_boot=("a", "a"),
     stop=tr.Stop(END + 3_605, (tr.CLOCK_JUMP,), False, (END + 2, END + 3_602)),
-    events=(event(506, END), event(507, END + 3_600)),
+    events=(event(STANDBY, END), event(AWAKE, END + 3_600)),
 )
 UNPLUGGED = replace(
     POWER,
     ubuntu_boot=("a", "a"),
     stop=tr.Stop(END + 5, (tr.NO_MAINS,), True),
-    events=(event(105, START - 90, on_mains=True), event(105, END - 5, on_mains=False)),
+    events=(
+        event(tr.POWER_SOURCE, START - 90, on_mains=True),
+        event(tr.POWER_SOURCE, END - 5, on_mains=False),
+    ),
 )
 
 
@@ -69,7 +79,7 @@ class CauseTest(unittest.TestCase):
         ):
             with self.subTest(expected=expected):
                 self.assertIs(tr.cause(evidence), expected)
-        old = replace(SLEEP, events=(event(42, END), event(107, END + 3_600)))
+        old = replace(SLEEP, events=(event(ASLEEP, END), event(RESUMED, END + 3_600)))
         self.assertIs(tr.cause(old), tr.Cause.SLEEP)
 
     def _refused(self, base: tr.Evidence, cases: dict) -> None:
@@ -97,17 +107,66 @@ class CauseTest(unittest.TestCase):
                 "an unrelated power cut": {
                     "events": (
                         late,
-                        event(6008, END + 90_010, went_down=END + 89_000),
+                        event(tr.UNEXPECTED, END + 90_010, went_down=END + 89_000),
                     )
                 },
                 "an unrelated restart": {
                     "events": (
-                        event(1074, END + 89_960),
-                        event(13, END + 89_980),
+                        event(tr.ASKED_DOWN, END + 89_960),
+                        event(tr.CONTROLLED, END + 89_980),
                         late,
                     )
                 },
-                "Windows wrote on": {"events": (*POWER.events, event(7001, END + 300))},
+                "Windows wrote on": {
+                    "events": (*POWER.events, event(OTHER, END + 300))
+                },
+                # nothing may be alive after the end that Windows names
+                "it went down before the last signs": {
+                    "events": (boot, replace(noticed[1], went_down=END - 45))
+                },
+                "it went down between the last two signs": {
+                    "events": (boot, replace(noticed[1], went_down=END + 1))
+                },
+                "a request, but the end was much later": {
+                    "events": (
+                        event(tr.ASKED_DOWN, END - 20),
+                        boot,
+                        replace(noticed[1], went_down=END + 800),
+                    )
+                },
+                "two moments": {
+                    "events": (
+                        *POWER.events,
+                        event(tr.UNEXPECTED, END + 911, went_down=END + 5),
+                    )
+                },
+                "an orderly end as well": {
+                    "events": (*POWER.events, event(tr.CONTROLLED, END + 4))
+                },
+                "the log was closed as well": {
+                    "events": (*POWER.events, event(tr.LOG_ENDED, END + 4))
+                },
+                "the report of a later start": {
+                    "events": (boot, event(tr.BOOT, END + 905), noticed[1])
+                },
+                "the report of an earlier start": {
+                    "events": (boot, replace(noticed[1], time=END + 899))
+                },
+                "an unclean end noticed while it worked": {
+                    "events": (*POWER.events, event(tr.UNCLEAN, START + 500))
+                },
+                "an event without a time": {
+                    "events": (*POWER.events, event(OTHER, float("nan")))
+                },
+                "a start while it worked": {
+                    "events": (*POWER.events, event(tr.BOOT, START + 500))
+                },
+                "a moment that is no number": {
+                    "events": (boot, replace(noticed[1], went_down=float("nan")))
+                },
+                "another program with the same number": {
+                    "events": (boot, replace(noticed[1], kind=("Other", 6008)))
+                },
                 "no ticks": {"ticks": ()},
                 "no watcher": {"seen": ()},
                 "a sick last tick": {
@@ -132,21 +191,161 @@ class CauseTest(unittest.TestCase):
         )
 
     def test_a_restart(self):
-        asked, down, boot = RESTART.events
+        asked, closed, down, boot = RESTART.events
         self._refused(
             RESTART,
             {
-                "asked much earlier": {"events": (event(1074, END - 600), down, boot)},
-                "asked twice": {
+                "asked much earlier": {
+                    "events": (event(tr.ASKED_DOWN, END - 600), closed, down, boot)
+                },
+                "asked again much later": {
                     "events": (
                         asked,
-                        event(1074, END + 9_000),
+                        event(tr.ASKED_DOWN, END + 9_000),
+                        event(tr.LOG_ENDED, END + 9_010),
+                        event(tr.CONTROLLED, END + 9_020),
                         event(tr.BOOT, END + 9_040),
                     )
                 },
+                # the request alone does not say that anything ended
+                "only asked": {"events": (asked, boot)},
+                "nobody asked": {"events": (closed, down, boot)},
+                "the log was not closed": {"events": (asked, down, boot)},
+                "no shutdown": {"events": (asked, closed, boot)},
+                "two shutdowns": {"events": (*RESTART.events, down)},
+                "closed before it was asked": {
+                    "events": (asked, replace(closed, time=END - 21), down, boot)
+                },
+                "closed after the shutdown": {
+                    "events": (asked, replace(closed, time=END + 6), down, boot)
+                },
+                "it did not end in order": {
+                    "events": (*RESTART.events, event(tr.UNCLEAN, END + 41))
+                },
                 # event 13 is no end of the work
                 "the work went on after 13": {
-                    "events": (asked, event(13, END - 15), boot)
+                    "events": (
+                        asked,
+                        replace(closed, time=END - 16),
+                        replace(down, time=END - 15),
+                        boot,
+                    )
+                },
+                "the shutdown came late": {
+                    "events": (
+                        asked,
+                        closed,
+                        replace(down, time=END + 70),
+                        replace(boot, time=END + 90),
+                    )
+                },
+                "Windows wrote on": {
+                    "events": (*RESTART.events, event(OTHER, END + 20))
+                },
+            },
+        )
+        # an update may start Windows twice; the second time is another matter
+        again = (
+            event(tr.ASKED_DOWN, END + 100),
+            event(tr.LOG_ENDED, END + 101),
+            event(tr.CONTROLLED, END + 102),
+            event(tr.BOOT, END + 120),
+        )
+        twice = replace(RESTART, events=(*RESTART.events, *again))
+        self.assertIs(tr.cause(twice), tr.Cause.POWER_OR_RESTART)
+
+    def test_the_watcher_has_to_work_for_every_cause(self):
+        looks = seen(100)
+
+        def blind(first: int, until: int = 100) -> tuple:
+            """It writes, but does not get to see the ticks after `first`."""
+            return tuple(
+                replace(s, sequence=min(s.sequence, first))
+                if s.sequence <= until
+                else s
+                for s in looks
+            )
+
+        cases = {
+            "nothing": {"seen": ()},
+            "always the first tick": {"seen": blind(1)},
+            "never a tick": {"seen": blind(0)},
+            "blind at the end": {"seen": blind(96)},
+            "blind for a while": {"seen": blind(40, until=50)},
+            "a long hole": {"seen": (*looks[:40], *looks[44:])},
+            "it began late": {"seen": looks[4:]},
+            "it stopped early": {"seen": looks[:95]},
+            "the wrong order": {"seen": (looks[1], looks[0], *looks[2:])},
+            "back to an older tick": {
+                "seen": (*looks[:50], replace(looks[50], sequence=49), *looks[51:])
+            },
+            "a tick from the future": {
+                "seen": (*looks[:50], replace(looks[50], sequence=52), *looks[51:])
+            },
+            "one look at another attempt": {
+                "seen": (*looks[:50], replace(looks[50], attempt=2), *looks[51:])
+            },
+            "a time that is no number": {
+                "seen": (*looks[:50], replace(looks[50], time=float("nan")))
+            },
+            "the launcher was silent": {
+                "ticks": tuple(
+                    replace(t, sequence=n)
+                    for n, t in enumerate((*ticks(40), *ticks(100)[44:]), 1)
+                ),
+                "seen": tuple(
+                    replace(s, sequence=min(s.sequence, max(40, s.sequence - 4)))
+                    for s in looks
+                ),
+            },
+            "the clock of the watcher went back": {
+                "seen": (
+                    *looks[:50],
+                    replace(looks[50], sequence=50, time=looks[49].time - 1),
+                    *looks[51:],
+                )
+            },
+            "the first tick is gone": {
+                "ticks": tuple(replace(t, sequence=t.sequence + 1) for t in ticks(100))
+            },
+            "a tick is missing": {"ticks": (*ticks(50), *ticks(100)[51:])},
+            "a sick tick": {
+                "ticks": (
+                    *ticks(50),
+                    replace(ticks(100)[50], healthy=False),
+                    *ticks(100)[51:],
+                )
+            },
+        }
+        for base in (POWER, RESTART, SLEEP, UNPLUGGED):
+            self._refused(base, cases)
+
+    def test_one_beat_behind_is_no_fault(self):
+        late = tuple(replace(s, sequence=max(0, s.sequence - 1)) for s in seen(100))
+        early = tuple(replace(s, time=s.time - 3) for s in late)
+        for base in (POWER, RESTART, SLEEP, UNPLUGGED):
+            for looks in (late, early):
+                tr.cause(replace(base, seen=looks))
+
+    def test_before_anything_started(self):
+        """The power is looked at before the watcher and the first tick."""
+        stop = tr.Stop(START + 2, (tr.NO_MAINS,), True)
+        off = (event(tr.POWER_SOURCE, START - 9, on_mains=False),)
+        first = replace(UNPLUGGED, stop=stop, ticks=(), seen=(), events=off)
+        self.assertIs(tr.cause(first), tr.Cause.UNPLUGGED)
+        self._refused(
+            first,
+            {
+                "a watcher without a launcher": {"seen": seen(1)},
+                "the ticks are gone": {"stop": replace(stop, time=START + 40)},
+                "during a step": {"stop": replace(stop, before_a_step=False)},
+                "another reason": {"stop": replace(stop, reasons=(tr.CLOCK_JUMP,))},
+                "one more reason": {
+                    "stop": replace(stop, reasons=(tr.NO_MAINS, "too much memory"))
+                },
+                "a launcher without a watcher": {
+                    "ticks": ticks(2),
+                    "stop": replace(stop, time=START + 22),
                 },
             },
         )
@@ -160,19 +359,37 @@ class CauseTest(unittest.TestCase):
                 "never woke": {"events": SLEEP.events[:1]},
                 "never slept": {"events": SLEEP.events[1:]},
                 "another sleep": {
-                    "events": (event(506, END + 200), event(507, END + 3_600))
+                    "events": (event(STANDBY, END + 200), event(AWAKE, END + 3_600))
                 },
-                "a shorter sleep": {"events": (event(506, END), event(507, END + 900))},
+                "a shorter sleep": {
+                    "events": (event(STANDBY, END), event(AWAKE, END + 900))
+                },
                 "one more reason": {
                     "stop": replace(stop, reasons=(tr.CLOCK_JUMP, "too much memory"))
                 },
                 "another reason": {"stop": replace(stop, reasons=("too much memory",))},
                 "no reason": {"stop": replace(stop, reasons=())},
                 "no jump": {"stop": replace(stop, jump=None)},
+                "it worked on after the jump": {
+                    "stop": replace(stop, time=END + 3_700)
+                },
+                "a stop before it woke": {"stop": replace(stop, time=END + 3_590)},
+                "a tick from after the jump": {
+                    "stop": replace(stop, jump=(END - 15, END + 3_602))
+                },
+                "the watcher was awake": {
+                    "seen": (*seen(100), tr.Seen(1, BOOT, END + 1_800, 100))
+                },
                 "a process may be left": {"left_running": 2},
                 "the clock went back": {"stop": replace(stop, time=END - 1)},
             },
         )
+
+    def test_the_watcher_may_look_again_after_the_sleep(self):
+        looks = (*seen(100), tr.Seen(1, BOOT, END + 3_604, 100))
+        after = (*looks, tr.Seen(1, BOOT, END + 3_614, 100))
+        for found in (looks, after):
+            self.assertIs(tr.cause(replace(SLEEP, seen=found)), tr.Cause.SLEEP)
 
     def test_unplugged(self):
         on, off = UNPLUGGED.events
@@ -181,7 +398,14 @@ class CauseTest(unittest.TestCase):
             {
                 "during a step": {"stop": replace(UNPLUGGED.stop, before_a_step=False)},
                 "Windows does not know": {"events": ()},
-                "it was back": {"events": (on, off, event(105, END, on_mains=True))},
+                "one more reason": {
+                    "stop": replace(
+                        UNPLUGGED.stop, reasons=(tr.NO_MAINS, "too much memory")
+                    )
+                },
+                "it was back": {
+                    "events": (on, off, event(tr.POWER_SOURCE, END, on_mains=True))
+                },
                 "only afterwards": {"events": (on, replace(off, time=END + 60))},
                 "without its side": {"events": (on, replace(off, on_mains=None))},
             },
@@ -195,7 +419,7 @@ class TimeTest(unittest.TestCase):
         self.assertEqual(tr.used_seconds(POWER), 1_900)  # until Windows is back
         # 13 is there, and the time still goes on to the next start
         self.assertEqual(tr.used_seconds(RESTART), 1_040)
-        later = (*RESTART.events[:2], event(tr.BOOT, END + 7_000))
+        later = (*RESTART.events[:3], event(tr.BOOT, END + 7_000))
         self.assertEqual(tr.used_seconds(replace(RESTART, events=later)), 8_000)
 
     def test_never_less_than_the_last_tick(self):
@@ -207,7 +431,7 @@ class TimeTest(unittest.TestCase):
     def test_no_bound(self):
         for changes in (
             {"events": ()},
-            {"events": (event(13, END + 5),)},
+            {"events": (event(tr.CONTROLLED, END + 5),)},
             {"events": (event(tr.BOOT, END - 5),)},
             {"ticks": (*ticks(99), replace(ticks(100)[-1], time=START))},
             {"ticks": (*ticks(99), replace(ticks(100)[-1], elapsed=2_000.0))},
@@ -230,6 +454,7 @@ class BudgetTest(unittest.TestCase):
         for changes in (
             {"retried": 2},
             {"retried": -1},
+            {"retried": False},
             {"used_before": 8_101},
             {"stored": 101},
             {"now": START + 50_001},

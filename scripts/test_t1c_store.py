@@ -10,6 +10,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +24,18 @@ GIVEN = {
     "stored_bytes": 0,
     "started": 1.0,
     "boot": "b",
+}
+OTHER_KINDS = {
+    # 1 is not True and 3.0 is not 3, although they are equal
+    "first": (1, 0, "false", None),
+    "number": (3.0, "3"),
+    "segment": ("", "../up", 1),
+    "inputs": ("", None),
+    "plan": (1,),
+    "boot": (None,),
+    "used_seconds": (True, "2", -1.0, float("nan"), float("inf")),
+    "stored_bytes": (False, 0.0, -1),
+    "started": (True, float("nan"), None),
 }
 KEYS = [f"game-{number}" for number in range(12)]
 
@@ -82,8 +95,15 @@ class StoreTest(unittest.TestCase):
             folder = one.folder(root or self.root)
             ts.save(folder, KEYS[number], result(number, **more), whole)
 
-    def _inspect(self, one, counted=0, root=None) -> ts.Found:
-        return ts.inspect(one.folder(root or self.root), whole, KEYS, counted)
+    def _count(self, one, counted, root=None) -> None:
+        """The last tick had seen this many results."""
+        log = ts.Ticks(one.folder(root or self.root))
+        last = "x" if counted else None
+        log.add(time=1.0, elapsed=1.0, counted=counted, last=last, healthy=True)
+        log.close()
+
+    def _inspect(self, one, root=None) -> ts.Found:
+        return ts.inspect(one.folder(root or self.root), whole, KEYS)
 
     # -- one write -----------------------------------------------------------------
 
@@ -170,6 +190,42 @@ class StoreTest(unittest.TestCase):
                 self.assertEqual(self._begin(root).number, 2 + began)
                 self.assertEqual(self._inspect(first, root=root), ts.Found({}, {}))
 
+    def test_a_retry_that_calls_itself_first(self):
+        """`"first": 1` is neither a first attempt nor a retry. It counted as none."""
+        self._begin()
+        self._begin()
+        path = self.root / "journal/000002.json"
+        value = json.loads(path.read_bytes())
+        path.write_bytes(json.dumps({**value, "first": 1}).encode())
+        with self.assertRaisesRegex(ts.Broken, "another kind"):
+            ts.journal(self.root)
+
+    def test_a_segment_outside_of_the_folder(self):
+        self._begin()
+        path = self.root / "journal/000001.json"
+        value = json.loads(path.read_bytes())
+        path.write_bytes(json.dumps({**value, "segment": "../up"}).encode())
+        with self.assertRaisesRegex(ts.Broken, "another kind"):
+            ts.journal(self.root)
+
+    def test_retries_are_counted_from_the_segments(self):
+        self._begin()
+        self._begin()
+        first, second = ts.journal(self.root)
+        self.assertEqual(ts.retries((first, replace(second, first=True))), 1)
+
+    def test_a_wrong_value_never_gets_into_the_journal(self):
+        for changes in (
+            {"used_seconds": -1.0},
+            {"stored_bytes": True},
+            {"stored_bytes": -1},
+            {"started": float("nan")},
+            {"inputs": ""},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ts.Broken):
+                self._begin(**changes)
+        self.assertEqual(ts.journal(self.root), ())
+
     def test_a_first_attempt_that_stopped_before_its_folder(self):
         self.assertTrue(self._crash(self._begin, "kept"))
         again = self._begin()
@@ -197,6 +253,11 @@ class StoreTest(unittest.TestCase):
             "another plan": {names[2]: changed(names[2], plan="x")},
             "a second first one": {names[2]: changed(names[2], first=True)},
             "a stranger": {"note": b"{}"},
+            **{
+                f"{field} = {value!r}": {names[2]: changed(names[2], **{field: value})}
+                for field, values in OTHER_KINDS.items()
+                for value in values
+            },
         }
         for name, files in cases.items():
             with self.subTest(name=name):
@@ -224,11 +285,12 @@ class StoreTest(unittest.TestCase):
                     root = self._root(f"{writing}-{point}")
                     one = self._begin(root)
                     self._save(one, [0], root)
+                    self._count(one, 1, root)
                     crashed = self._crash(
                         lambda o=one, r=root: self._save(o, [1], r), point, count
                     )
                     self.assertTrue(crashed)
-                    found = self._inspect(one, 1, root)
+                    found = self._inspect(one, root)
                     named = point in ("named", "kept")
                     receipt = writing == "receipt" and named
                     data = writing == "receipt" or named
@@ -269,12 +331,24 @@ class StoreTest(unittest.TestCase):
                     with self.assertRaises(ts.Broken):
                         self._inspect(one, root=root)
                 else:
+                    self._count(one, 2, root)
                     self.assertEqual(
-                        set(self._inspect(one, 2, root).unreceipted), {KEYS[1]}
+                        set(self._inspect(one, root).unreceipted), {KEYS[1]}
                     )
                     # the last tick had counted all three: something was lost
+                    (one.folder(root) / "ticks").unlink()
+                    self._count(one, 3, root)
                     with self.assertRaisesRegex(ts.Broken, "were lost"):
-                        self._inspect(one, 3, root)
+                        self._inspect(one, root)
+
+    def test_a_receipt_is_compared_byte_by_byte(self):
+        one = self._begin()
+        self._save(one, [0])
+        path = one.folder(self.root) / "receipts" / KEYS[0]
+        value = json.loads(path.read_bytes())
+        path.write_bytes(json.dumps({**value, "size": float(value["size"])}).encode())
+        with self.assertRaisesRegex(ts.Broken, "differs from its receipt"):
+            self._inspect(one)
 
     def test_an_unreadable_result_without_a_receipt(self):
         one = self._begin()
@@ -303,15 +377,15 @@ class StoreTest(unittest.TestCase):
         return self._begin()
 
     def _known(self) -> dict[str, str]:
-        *earlier, _ = ts.journal(self.root)
-        return ts.union(self._inspect(one) for one in earlier)
+        last = ts.journal(self.root)[-1]
+        return ts.finished_before(self.root, last, whole, KEYS)
 
     def test_the_last_attempt_is_compared_with_every_earlier_one(self):
         last = self._two_stops()
         known = self._known()
         self.assertEqual(set(known), set(KEYS[:10]))
         self._save(last, range(12), seconds=3.0)
-        ts.confirm(self.root, last, whole, KEYS, known)
+        ts.confirm(self.root, last, whole, KEYS)
         found = ts.confirmed(self.root, "front-1", whole, KEYS)
         self.assertEqual(set(found), set(KEYS))
 
@@ -329,7 +403,7 @@ class StoreTest(unittest.TestCase):
                 with self.assertRaisesRegex(ts.Broken, "differs"):
                     ts.require_known(known, KEYS[number], own)
                 with self.assertRaisesRegex(ts.Broken, "differs"):
-                    ts.confirm(self.root, last, whole, KEYS, known)
+                    ts.confirm(self.root, last, whole, KEYS)
                 self.assertIsNone(ts.confirmed(self.root, "front-1", whole, KEYS))
 
     def test_earlier_attempts_that_disagree(self):
@@ -341,10 +415,10 @@ class StoreTest(unittest.TestCase):
         first = self._begin()
         self.assertTrue(self._crash(lambda: self._save(first, [0]), "named"))
         last = self._begin()
-        known = self._known()
+        self.assertEqual(set(self._known()), {KEYS[0]})
         self._save(last, range(12), score=1)
         with self.assertRaisesRegex(ts.Broken, "differs"):
-            ts.confirm(self.root, last, whole, KEYS, known)
+            ts.confirm(self.root, last, whole, KEYS)
 
     # -- the segment ---------------------------------------------------------------
 
@@ -358,7 +432,7 @@ class StoreTest(unittest.TestCase):
             with self.subTest(point=point):
                 root = self._root(f"confirm-{point}")
                 one = self._ready(root)
-                end = lambda r=root, o=one: ts.confirm(r, o, whole, KEYS, {})  # noqa: E731
+                end = lambda r=root, o=one: ts.confirm(r, o, whole, KEYS)  # noqa: E731
                 self.assertTrue(self._crash(end, point))
                 found = ts.confirmed(root, "front-1", whole, KEYS)
                 if point in ("named", "kept"):
@@ -373,21 +447,21 @@ class StoreTest(unittest.TestCase):
         one = self._begin()
         self._save(one, range(11))
         with self.assertRaisesRegex(ts.Broken, "not complete"):
-            ts.confirm(self.root, one, whole, KEYS, {})
+            ts.confirm(self.root, one, whole, KEYS)
         self._save(one, [11])
         (one.folder(self.root) / "receipts" / KEYS[4]).unlink()
         with self.assertRaisesRegex(ts.Broken, "not complete"):
-            ts.confirm(self.root, one, whole, KEYS, {})
+            ts.confirm(self.root, one, whole, KEYS)
 
     def test_only_the_last_attempt_can_end_it(self):
         one = self._ready(self.root)
         self._begin()
         with self.assertRaisesRegex(ts.Broken, "not the last"):
-            ts.confirm(self.root, one, whole, KEYS, {})
+            ts.confirm(self.root, one, whole, KEYS)
 
     def test_a_confirmation_does_not_stand_alone(self):
         one = self._ready(self.root)
-        ts.confirm(self.root, one, whole, KEYS, {})
+        ts.confirm(self.root, one, whole, KEYS)
         path = self.root / "front-1/confirmed.json"
         saved = path.read_bytes()
         value = json.loads(saved)
@@ -396,6 +470,9 @@ class StoreTest(unittest.TestCase):
             {"attempt_digest": "x"},
             {"segment": "back-1"},
             {"more": 1},
+            {"attempt": True},
+            {"compared": 1},
+            {"compared": False},
             {"results": {**value["results"], KEYS[0]: "x"}},
             {"results": {k: v for k, v in value["results"].items() if k != KEYS[0]}},
         ):
@@ -421,7 +498,7 @@ class StoreTest(unittest.TestCase):
                 time=float(number),
                 elapsed=float(number),
                 counted=number,
-                last=None,
+                last="x" if number else None,
                 healthy=True,
             )
         log.close()
@@ -441,6 +518,32 @@ class StoreTest(unittest.TestCase):
             "a changed line": saved.replace(b'"counted": 1', b'"counted": 2'),
             "a broken line": lines[0] + b"{\n" + lines[2],
             "an empty line": lines[0] + b"\n",
+            **{
+                f"{name} = {value!r}": lines[0]
+                + lines[1]
+                + json.dumps(json.loads(lines[2]) | {name: value}).encode()
+                + b"\n"
+                for name, value in (
+                    ("sequence", 3.0),
+                    ("healthy", 1),
+                    ("healthy", "true"),
+                    ("counted", 2.0),
+                    ("counted", True),
+                    ("time", float("nan")),
+                    ("time", None),
+                    ("elapsed", float("inf")),
+                    ("last", None),
+                    ("last", 1),
+                )
+            },
+            "fewer seconds": lines[0]
+            + lines[1]
+            + json.dumps(json.loads(lines[2]) | {"elapsed": 0.5}).encode()
+            + b"\n",
+            "fewer results": lines[0]
+            + lines[1]
+            + json.dumps(json.loads(lines[2]) | {"counted": 0, "last": None}).encode()
+            + b"\n",
             "backwards": lines[0] + lines[1] + json.dumps(back).encode() + b"\n",
         }.items():
             with self.subTest(name=name), self.assertRaises(ts.Broken):

@@ -13,16 +13,22 @@ from math import isfinite
 from scripts.t1c_store import Tick
 
 RETRIES = 2  # in the whole of stage C
-TOGETHER = 30.0  # seconds between the last sign of the launcher and of the watcher
+TOGETHER = 30.0  # seconds without a sign that are still no stop
+LAG = 20.0  # a tick this old has to be known to the watcher: two beats
+SECOND = 1.0  # what a clock or the text of 6008 may cut off
 NEAR = 60.0  # between an event of the Windows log and what it has to explain
 CLOCK_JUMP, NO_MAINS = "clock jump", "not on mains power"
 
-SLEEPS = {506: 507, 42: 107}  # entering -> leaving
-ASKED_DOWN = 1074  # somebody or an update asked for it
-UNEXPECTED = 6008  # 41 comes along with it, but names no moment
-CONTROLLED = 13  # Kernel-General: a shutdown is going on. It does not say who is done
-BOOT = 12  # Kernel-General: Windows started
-POWER_SOURCE = 105
+# An event is its provider and its number: the numbers alone are not unique.
+_POWER, _GENERAL = "Microsoft-Windows-Kernel-Power", "Microsoft-Windows-Kernel-General"
+SLEEPS = {(_POWER, 506): (_POWER, 507), (_POWER, 42): (_POWER, 107)}
+ASKED_DOWN = ("User32", 1074)  # the wish of somebody or of an update, not the end
+LOG_ENDED = ("EventLog", 6006)  # the log was closed in good order
+CONTROLLED = (_GENERAL, 13)  # a shutdown is going on. It does not say who is done
+BOOT = (_GENERAL, 12)
+UNCLEAN = (_POWER, 41)  # written by the next start, and names no moment
+UNEXPECTED = ("EventLog", 6008)  # written by the next start, with the moment
+POWER_SOURCE = (_POWER, 105)
 
 
 class NoRetry(RuntimeError):
@@ -37,7 +43,7 @@ class Cause(Enum):
 
 @dataclass(frozen=True)
 class WindowsEvent:
-    number: int
+    kind: tuple[str, int]  # provider and number
     time: float
     """When it was written. For 6008 and 41 this is the start that noticed it."""
     on_mains: bool | None = None  # 105 only
@@ -46,12 +52,15 @@ class WindowsEvent:
 
 @dataclass(frozen=True)
 class Seen:
-    """One look of the watcher. It writes every ten seconds, news or not."""
+    """One look of the watcher. It writes every ten seconds, news or not.
+
+    It starts before the first process of the attempt, or at most `TOGETHER` later.
+    """
 
     attempt: int
     windows_boot: float
     time: float
-    sequence: int  # of the last tick it could read
+    sequence: int  # of the last tick it could read, 0 before the first
 
 
 @dataclass(frozen=True)
@@ -80,7 +89,10 @@ class Evidence:
 
 def _ordered(evidence: Evidence) -> None:
     moments = [evidence.started, *(t.time for t in evidence.ticks)]
-    if not all(map(isfinite, moments)):
+    others = [*(e.time for e in evidence.events), *(s.time for s in evidence.seen)]
+    if evidence.stop:
+        others += [evidence.stop.time, *(evidence.stop.jump or ())]
+    if not all(map(isfinite, [*moments, *others])):
         raise NoRetry("a time is not a number")
     for one, tick in zip(moments, evidence.ticks, strict=False):
         if tick.time < one:
@@ -94,7 +106,7 @@ def _ordered(evidence: Evidence) -> None:
 
 def next_boot(evidence: Evidence) -> float | None:
     last = evidence.ticks[-1].time if evidence.ticks else evidence.started
-    later = [e.time for e in evidence.events if e.number == BOOT and e.time > last]
+    later = [e.time for e in evidence.events if e.kind == BOOT and e.time > last]
     return min(later, default=None)
 
 
@@ -116,9 +128,9 @@ def _slept(stop: Stop, events: Sequence[WindowsEvent]) -> bool:
     if stop.jump is None:
         return False
     before, after = stop.jump
-    for number, leaving in SLEEPS.items():
-        for enter in (e.time for e in events if e.number == number):
-            ends = [e.time for e in events if e.number == leaving and e.time > enter]
+    for entering, leaving in SLEEPS.items():
+        for enter in (e.time for e in events if e.kind == entering):
+            ends = [e.time for e in events if e.kind == leaving and e.time > enter]
             end = min(ends, default=None)
             if (
                 end is not None
@@ -130,61 +142,137 @@ def _slept(stop: Stop, events: Sequence[WindowsEvent]) -> bool:
 
 
 def _unplugged(stop: Stop, events: Sequence[WindowsEvent]) -> bool:
-    known = [e for e in events if e.number == POWER_SOURCE and e.time <= stop.time]
+    known = [e for e in events if e.kind == POWER_SOURCE and e.time <= stop.time]
     latest = max(known, key=lambda e: e.time, default=None)
     return stop.before_a_step and latest is not None and latest.on_mains is False
 
 
+def _watched(evidence: Evidence) -> None:
+    """Both records are whole up to the stop, for whatever cause.
+
+    A watcher that could not write, or that did not get to see the ticks, is a stop of
+    its own (section 9) and must not hide behind a sleep or a power cut.
+    """
+    ticks, seen, stop = evidence.ticks, evidence.seen, evidence.stop
+    if not ticks or not seen:
+        raise NoRetry("no sign of the last moments")
+    if [t.sequence for t in ticks] != list(range(1, len(ticks) + 1)):
+        raise NoRetry("a tick is missing")
+    if not all(t.healthy is True for t in ticks):
+        raise NoRetry("something was wrong before")
+    jump = stop.jump if stop and stop.reasons == (CLOCK_JUMP,) else None
+    if jump and not (
+        ticks[-1].time <= jump[0] + SECOND and jump[0] <= jump[1] <= stop.time
+    ):
+        raise NoRetry("the jump does not fit the ticks and the stop")
+    ended = stop.time if stop else ticks[-1].time
+
+    def gaps(times: Sequence[float]) -> None:
+        for one, other in zip(times, times[1:], strict=False):
+            asleep = jump and (
+                abs(one - jump[0]) <= TOGETHER and abs(other - jump[1]) <= TOGETHER
+            )
+            if other - one > TOGETHER and not asleep:
+                raise NoRetry("a record stopped for a while")
+
+    gaps([evidence.started, *(t.time for t in ticks), ended])
+    gaps([evidence.started, *(s.time for s in seen if s.time <= ended), ended])
+
+    before = Seen(evidence.attempt, evidence.windows_boot, evidence.started, 0)
+    for one, look in zip((before, *seen), seen, strict=False):
+        if (look.attempt, look.windows_boot) != (before.attempt, before.windows_boot):
+            raise NoRetry("the watcher saw another attempt or another start")
+        if look.time < one.time or look.sequence < one.sequence:
+            raise NoRetry("the watcher went backwards")
+        if look.sequence > len(ticks):
+            raise NoRetry("the watcher saw a tick that is gone")
+        if look.sequence and ticks[look.sequence - 1].time > look.time + SECOND:
+            raise NoRetry("the watcher saw a tick before it was there")
+        if sum(t.time <= look.time - LAG for t in ticks) > look.sequence:
+            raise NoRetry("the watcher did not see the ticks")
+
+
+def _end_of_windows(evidence: Evidence, last: float, boot: float) -> float:
+    """When Windows went down, from everything that it wrote about this one start.
+
+    `last` is the last sign of the launcher or the watcher: nothing may be alive after
+    the end. The request to go down (1074) alone does not say that it happened.
+    """
+    boots = [e.time for e in evidence.events if e.kind == BOOT]
+    if any(evidence.started < time < boot for time in boots):
+        raise NoRetry("Windows was started in between")
+    following = min((time for time in boots if time > boot), default=float("inf"))
+    mine = [e for e in evidence.events if evidence.started <= e.time < following]
+
+    def times(kind: tuple[str, int]) -> list[float]:
+        return [e.time for e in mine if e.kind == kind]
+
+    # What comes after the start belongs to the next end: updates may start it twice.
+    asked, closed, down = (
+        [time for time in times(kind) if time < boot]
+        for kind in (ASKED_DOWN, LOG_ENDED, CONTROLLED)
+    )
+    if any(time < boot for time in (*times(UNEXPECTED), *times(UNCLEAN))):
+        raise NoRetry("Windows noticed an end before it started again")
+    named = {e.went_down for e in mine if e.kind == UNEXPECTED}
+    if named:
+        [end, *more] = named
+        if more or end is None or not isfinite(end):
+            raise NoRetry("Windows does not name one moment")
+        if down or closed:
+            raise NoRetry("an orderly end and an unexpected one")
+    else:
+        if times(UNCLEAN):
+            raise NoRetry("an unclean end without its moment")
+        if not asked or len(closed) != 1 or len(down) != 1:
+            raise NoRetry("no word of an orderly end")
+        [end] = down
+        if not max(asked) <= closed[0] <= end or abs(max(asked) - last) > NEAR:
+            raise NoRetry("the orderly end does not belong together")
+    if not last - SECOND <= end <= min(last + NEAR, boot):
+        raise NoRetry("Windows went down at another time")
+    return end
+
+
 def _went_down(evidence: Evidence) -> None:
     """The launcher, the watcher and Windows itself stopped as one."""
-    if not evidence.ticks or not evidence.seen:
-        raise NoRetry("no sign of the last moments")
-    if any(
-        (s.attempt, s.windows_boot) != (evidence.attempt, evidence.windows_boot)
-        for s in evidence.seen
-    ):
-        raise NoRetry("the watcher saw another attempt or another start")
     if evidence.ubuntu_boot[0] == evidence.ubuntu_boot[1]:
         raise NoRetry("Ubuntu was not started again")
     boot = next_boot(evidence)
     if boot is None:
         raise NoRetry("Windows was not started again")
     tick, seen = evidence.ticks[-1], evidence.seen[-1]
-    if not tick.healthy:
-        raise NoRetry("something was wrong before")
-    if seen.sequence > tick.sequence:
-        raise NoRetry("the watcher saw a tick that is gone")
     if abs(seen.time - tick.time) > TOGETHER:
         raise NoRetry("the launcher and the watcher did not stop together")
-    last = max(seen.time, tick.time)
-    # Windows has to name this very moment. A start that comes later proves nothing.
-    asked = [e.time for e in evidence.events if e.number == ASKED_DOWN]
-    named = [e.went_down for e in evidence.events if e.number == UNEXPECTED]
-    if not any(t is not None and abs(t - last) <= NEAR for t in (*asked, *named)):
-        raise NoRetry("Windows does not say that it went down then")
-    if any(last + NEAR < e.time < boot - NEAR for e in evidence.events) or any(
-        last + NEAR < e.time < boot
-        for e in evidence.events
-        if e.number in (ASKED_DOWN, CONTROLLED)
-    ):
-        raise NoRetry("Windows was still running after both had stopped")
-    if any(e.number == CONTROLLED and e.time < tick.time for e in evidence.events):
-        raise NoRetry("the work went on after the shutdown")
+    end = _end_of_windows(evidence, max(seen.time, tick.time), boot)
+    if any(end + SECOND < e.time < boot for e in evidence.events):
+        raise NoRetry("Windows was still running after its end")
 
 
 def cause(evidence: Evidence) -> Cause:
     _ordered(evidence)
-    if evidence.left_running != 0:
+    if evidence.left_running != 0 or evidence.left_running is False:
         raise NoRetry("a process may still be running")
-    if evidence.stop is None:
+    stop = evidence.stop
+    if stop is None:
+        _watched(evidence)
         _went_down(evidence)
         return Cause.POWER_OR_RESTART
-    if len(evidence.stop.reasons) != 1:
+    if len(stop.reasons) != 1:
         raise NoRetry("not exactly one reason")
-    [reason] = evidence.stop.reasons
-    if reason == CLOCK_JUMP and _slept(evidence.stop, evidence.events):
+    # Only the look at the power before anything started may come before the watcher.
+    if not (
+        stop.reasons == (NO_MAINS,)
+        and stop.before_a_step
+        and not evidence.ticks
+        and not evidence.seen
+        and stop.time - evidence.started <= TOGETHER
+    ):
+        _watched(evidence)
+    [reason] = stop.reasons
+    if reason == CLOCK_JUMP and _slept(stop, evidence.events):
         return Cause.SLEEP
-    if reason == NO_MAINS and _unplugged(evidence.stop, evidence.events):
+    if reason == NO_MAINS and _unplugged(stop, evidence.events):
         return Cause.UNPLUGGED
     raise NoRetry(f"not shown to come from outside: {reason}")
 
@@ -209,7 +297,7 @@ def may_retry(
     now: float,
 ) -> tuple[Cause, float]:
     """The cause, and the seconds used so far with the failed attempt."""
-    if not 0 <= retried < RETRIES:
+    if type(retried) is not int or not 0 <= retried < RETRIES:
         raise NoRetry("no retry is left")
     found, spent = cause(evidence), used_seconds(evidence)
     used = used_before + spent
