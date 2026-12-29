@@ -15,6 +15,7 @@ from scripts.t1c_store import Tick
 RETRIES = 2  # in the whole of stage C
 TOGETHER = 30.0  # seconds without a sign that are still no stop
 LAG = 20.0  # a tick this old has to be known to the watcher: two beats
+LOOKS_APART = 15.0  # the launcher looks every ten; a sleep explains all but this
 SECOND = 1.0  # what a clock or the text of 6008 may cut off
 NEAR = 60.0  # between an event of the Windows log and what it has to explain
 CLOCK_JUMP, NO_MAINS = "clock jump", "not on mains power"
@@ -124,21 +125,33 @@ def used_seconds(evidence: Evidence) -> float:
     return max(end - evidence.started, elapsed)
 
 
+def _sleeps(events: Sequence[WindowsEvent]) -> list[tuple[float, float]]:
+    """Every sleep with its own end: no other one of its kind begins in between."""
+    found = []
+    for entering, leaving in SLEEPS.items():
+        begin = None
+        for event in sorted(events, key=lambda e: e.time):
+            if event.kind == entering:
+                begin = event.time
+            elif event.kind == leaving and begin is not None:
+                found.append((begin, event.time))
+                begin = None
+    return found
+
+
 def _slept(stop: Stop, events: Sequence[WindowsEvent]) -> bool:
+    """One sleep covers the jump, but for what lies between two looks anyway."""
     if stop.jump is None:
         return False
     before, after = stop.jump
-    for entering, leaving in SLEEPS.items():
-        for enter in (e.time for e in events if e.kind == entering):
-            ends = [e.time for e in events if e.kind == leaving and e.time > enter]
-            end = min(ends, default=None)
-            if (
-                end is not None
-                and abs(enter - before) <= NEAR
-                and abs(end - after) <= NEAR
-            ):
-                return True
-    return False
+    if after - before <= TOGETHER:
+        return False
+    return any(
+        min(leave, after) - max(enter, before) >= after - before - LOOKS_APART
+        and before - enter <= NEAR
+        and leave - after <= NEAR
+        for enter, leave in _sleeps(events)
+    )
 
 
 def _unplugged(stop: Stop, events: Sequence[WindowsEvent]) -> bool:

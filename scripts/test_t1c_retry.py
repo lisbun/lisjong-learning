@@ -375,7 +375,7 @@ class CauseTest(unittest.TestCase):
                 },
                 "a stop before it woke": {"stop": replace(stop, time=END + 3_590)},
                 "a tick from after the jump": {
-                    "stop": replace(stop, jump=(END - 15, END + 3_602))
+                    "stop": replace(stop, jump=(END - 10, END + 3_602))
                 },
                 "the watcher was awake": {
                     "seen": (*seen(100), tr.Seen(1, BOOT, END + 1_800, 100))
@@ -384,6 +384,72 @@ class CauseTest(unittest.TestCase):
                 "the clock went back": {"stop": replace(stop, time=END - 1)},
             },
         )
+
+    def test_a_sleep_has_to_explain_the_jump(self):
+        """A jump of 40 seconds, and sleeps that are near it but not the reason."""
+
+        def ask(*sleeps, kinds=(STANDBY, AWAKE), jump=(2, 42)) -> tr.Cause:
+            events = [
+                event(kind, END + time)
+                for sleep in sleeps
+                for kind, time in zip(kinds, sleep, strict=True)
+            ]
+            jumped = (END + jump[0], END + jump[1])
+            stop = tr.Stop(END + 45, (tr.CLOCK_JUMP,), False, jumped)
+            return tr.cause(replace(SLEEP, stop=stop, events=tuple(events)))
+
+        for sleep in (
+            (2, 42),
+            (0, 40),
+            (5, 44),
+            (-5, 47),
+            (9, 41),  # it fell asleep between two looks
+            (2, 27),  # exactly what two looks may leave open
+            (-58, 42),
+            (2, 102),
+        ):
+            for kinds in ((STANDBY, AWAKE), (ASLEEP, RESUMED)):
+                with self.subTest(sleep=sleep):
+                    self.assertIs(ask(sleep, kinds=kinds), tr.Cause.SLEEP)
+        self.assertIs(ask((-30, -20), (2, 42), (60, 90)), tr.Cause.SLEEP)
+
+        for name, sleeps in {
+            "over before the jump": [(-15, -10)],
+            "over when it jumped": [(-15, 2)],
+            "after the stop": [(50, 55)],
+            "from the end of the jump": [(42, 60)],
+            "short, in the middle": [(15, 20)],
+            "only the beginning": [(-10, 12)],
+            "only the end": [(32, 45)],
+            "as long, but before": [(-38, 2)],
+            "as long, but after": [(42, 82)],
+            "as long, over too early": [(-38, 20)],
+            "as long, begun too late": [(30, 82)],
+            "just too short": [(2, 26.9)],
+            "many short ones": [(2, 14), (15, 28), (29, 42)],
+            "it began long before": [(-59, 42)],
+            "it ended long after": [(2, 103)],
+        }.items():
+            with self.subTest(name=name), self.assertRaises(tr.NoRetry):
+                ask(*sleeps)
+        with self.assertRaises(tr.NoRetry):  # no jump at all
+            ask((2, 32), jump=(2, 32))
+
+    def test_a_sleep_ends_with_its_own_end(self):
+        """The log may miss an end. The next one does not belong to the first sleep."""
+        stop = tr.Stop(END + 45, (tr.CLOCK_JUMP,), False, (END + 2, END + 42))
+        for events in (
+            (event(STANDBY, END + 2), event(STANDBY, END + 38), event(AWAKE, END + 42)),
+            (event(STANDBY, END + 2), event(RESUMED, END + 42)),
+            (event(AWAKE, END + 2), event(STANDBY, END + 42)),
+            (event(STANDBY, END + 2), event(AWAKE, END + 6), event(AWAKE, END + 42)),
+        ):
+            for given in (events, events[::-1]):
+                with self.subTest(events=given), self.assertRaises(tr.NoRetry):
+                    tr.cause(replace(SLEEP, stop=stop, events=given))
+        fine = (event(AWAKE, END + 42), event(STANDBY, END + 2))  # in any order
+        found = tr.cause(replace(SLEEP, stop=stop, events=fine))
+        self.assertIs(found, tr.Cause.SLEEP)
 
     def test_the_watcher_may_look_again_after_the_sleep(self):
         looks = (*seen(100), tr.Seen(1, BOOT, END + 3_604, 100))
