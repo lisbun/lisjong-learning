@@ -70,6 +70,8 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [Issue #32](https://github.com/lisbun/lisjong-learning/issues/32)（同じ計画のT1段階B）の[Miai Bの手を小さなNNに教える部品](docs/t1b-teacher-b.md)は、[requirements-torch.txt](requirements-torch.txt) のPyTorch CPU版を加え、`cargo build --release --locked` の後に、同じPYTHONPATHで `python -B -m unittest scripts.test_t1b_rules scripts.test_t1b_fit scripts.test_t1b_run scripts.test_t1b_launch` で試験する。**実牌譜の読込、本物の教師への問い合わせ、本計算は、固定した実行票と個別承認があるまで行わない。**
 
+[Issue #35](https://github.com/lisbun/lisjong-learning/issues/35)（同じ計画のT1段階C）の[聞き直しとやり直しの部品](docs/t1c-asking-again.md)は、標準ライブラリだけで動き、`python3 -m unittest scripts.test_t1c_store scripts.test_t1c_retry scripts.test_t1c_plan` で試験する。実装中で、本物の教師・モデル・対局には使っていない。
+
 ## 変更の検査
 
 commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実行する（Python 3の標準ライブラリのみ）。Gitのindex全体を検査し、強制追加された無視対象、通常ファイル以外、バイナリの兆候、LFSポインタ、代表的な認証情報のパターンを拒否する。検出内容やファイル名は出力しない。秘密情報の疑いがあれば送信せず、内容を伏せて報告する。
