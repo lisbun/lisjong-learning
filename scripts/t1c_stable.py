@@ -72,6 +72,7 @@ def _seeds(seeds: tuple[int, ...], count: int) -> None:
 
 @dataclass(frozen=True)
 class StablePlan:
+    asking: str  # digest of the plan of the rounds, which names the seeds they used
     asked: str  # what `t1c_rounds.confirmations` says of the finished rounds
     model: Mapping[str, str]  # the last model of the rounds
     measured: tuple[int, ...]  # known development seeds, for the time only
@@ -199,6 +200,8 @@ class State:
 
 def state(run: Run) -> State:
     """Everything that is confirmed, checked against the plans of now."""
+    if run.asked.plan.digest != run.plan.asking:
+        raise RoundStop("another plan of the rounds")
     if rounds.confirmations(run.asked) != run.plan.asked:
         raise RoundStop("other rounds than those of the plan")
     marks: list = [run.plan.asked]

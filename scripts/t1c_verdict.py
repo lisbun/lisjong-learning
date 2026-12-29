@@ -62,8 +62,8 @@ class Interval:
     upper: float
 
 
-def interval(differences: Sequence[int]) -> Interval:
-    """Over whole blocks, in the order of the plan. Hanchans are no sample."""
+def variance(differences: Sequence[int]) -> Fraction:
+    """Of D in pt², over the whole blocks of a sample. Nothing is rounded."""
     if any(type(value) is not int for value in differences):
         raise VerdictStop("a difference is not a whole number")
     count = len(differences)
@@ -71,8 +71,14 @@ def interval(differences: Sequence[int]) -> Interval:
         raise VerdictStop("one block has no deviation")
     mean = Fraction(sum(differences), count)
     squares = sum((value - mean) ** 2 for value in differences)
-    sd = math.sqrt(squares / (count - 1)) / PER_SEAT
-    center = float(mean / PER_SEAT)
+    return Fraction(squares) / (count - 1) / PER_SEAT**2
+
+
+def interval(differences: Sequence[int]) -> Interval:
+    """Over whole blocks, in the order of the plan. Hanchans are no sample."""
+    sd = math.sqrt(variance(differences))
+    count = len(differences)
+    center = float(Fraction(sum(differences), count * PER_SEAT))
     half = t_critical(count - 1) * sd / math.sqrt(count)
     return Interval(count, center, sd, center - half, center + half)
 
@@ -88,9 +94,9 @@ def main(differences: Sequence[int]) -> dict:
 
 
 def screening(differences: Sequence[int], least: int, most: int) -> dict:
-    """NO-GO or on to the main comparison, whose K comes from this deviation."""
+    """NO-GO or on to the main comparison, whose K comes from this variance."""
     found = main(differences)
     if found["verdict"] == NO_GO:
         return found
-    blocks = blocks_for(found["sd"], least, most)
+    blocks = blocks_for(variance(differences), least, most)
     return {**found, "next_blocks": blocks, "verdict": CONTINUE}

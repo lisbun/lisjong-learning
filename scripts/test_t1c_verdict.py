@@ -3,6 +3,7 @@
 import math
 import statistics
 import unittest
+from fractions import Fraction
 from unittest import mock
 
 from scripts import t1c_plan as plan
@@ -96,16 +97,30 @@ class VerdictTest(unittest.TestCase):
             found = tv.screening(spread(mean, by, 20), 200, 500)
             with self.subTest(mean=mean, by=by):
                 self.assertEqual(found["verdict"], verdict)
-                blocks = plan.blocks_for(found["sd"])
+                blocks = plan.blocks_for(Fraction(by**2 * 20, 19 * 120**2))
                 wanted = blocks if verdict == tv.CONTINUE else None
                 self.assertEqual(found["next_blocks"], wanted)
 
+    def test_the_blocks_come_from_the_exact_variance(self):
+        """A K that is a whole number stays it, and anything above is rounded up."""
+        for values, blocks in (
+            ([5400, 5400, 1800, -5400, -5400, -1800], 392),
+            ([5400, 5400, 1800, -5400, -5400, -1800, 1, -1], 393),
+            ([5400, 5399, 1800, -5400, -5399, -1800], 392),
+            ([6300, 1800, 1800, -6300, -1800, -1800], 294),
+            ([6300, 1800, 1800, -6300, -1800, -1800, 1, -1], 295),
+        ):
+            values = values + [0] * (20 - len(values))
+            with self.subTest(values=values):
+                found = tv.screening(values, 200, 500)
+                self.assertEqual(found["next_blocks"], blocks)
+
     def test_the_blocks_of_the_main_comparison(self):
-        for sd, blocks in ((0, 200), (15.1, 200), (17, 252), (19, 315), (30, 500)):
+        for sd, blocks in ((0, 200), (15, 200), (17, 252), (19, 315), (30, 500)):
             with self.subTest(sd=sd):
-                self.assertEqual(plan.blocks_for(sd), blocks)
-        self.assertEqual(plan.blocks_for(17, 3, 5), 5)
-        self.assertEqual(plan.blocks_for(0, 3, 5), 3)
+                self.assertEqual(plan.blocks_for(Fraction(sd**2)), blocks)
+        self.assertEqual(plan.blocks_for(Fraction(289), 3, 5), 5)
+        self.assertEqual(plan.blocks_for(Fraction(0), 3, 5), 3)
         self.assertEqual(plan.segments(252), [40] * 6 + [12])
         self.assertEqual(plan.segments(5, 2), [2, 2, 1])
         self.assertTrue(math.isfinite(tv.interval(spread(0, 10**7, 500)).sd))

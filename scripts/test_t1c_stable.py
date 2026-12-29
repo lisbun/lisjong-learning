@@ -152,6 +152,7 @@ class StableComparisonTest(unittest.TestCase):
         cls.addClassCleanup(temporary.cleanup)
         asked = finished_rounds(Path(temporary.name))
         sealed = ts.StablePlan(
+            asking=asked.plan.digest,
             asked=rounds.confirmations(asked),
             model=MODEL,
             measured=MEASURED,
@@ -360,6 +361,40 @@ class StableComparisonTest(unittest.TestCase):
         main = replace(self.half_way.main, seeds=(704, 723, 799))
         with self.assertRaisesRegex(ts.RoundStop, "something else"):
             ts.state(replace(self.half_way, main=main))
+
+    def test_the_rounds_keep_their_plan(self):
+        """The seeds of the rounds are taken from it, so it cannot be exchanged."""
+        plans = self.run_.asked.plan
+        others = [
+            replace(plans, rounds=((102, 101), *plans.rounds[1:])),
+            replace(plans, measured=(797,)),
+            replace(plans, m0=dict.fromkeys(tp.HEADS, "1" * 64)),
+        ]
+        for name, run, following in (
+            ("first", self.at_first, "measure-stable"),
+            ("screening", self.before_retry, "screening"),
+            ("verdict", self.before_verdict, "screening-verdict"),
+            ("sealing", self.screened, None),
+            ("main", self.half_way, "main-2"),
+            ("over", self.run_, None),
+        ):
+            self.assertEqual(ts.state(run).next, following)
+            for number, other in enumerate(others):
+                changed = replace(run, asked=replace(run.asked, plan=other))
+                with (
+                    self.subTest(name=name, number=number),
+                    self.assertRaisesRegex(ts.RoundStop, "another plan of the rounds"),
+                ):
+                    ts.state(changed)
+        # A seed that was learned from, in a main comparison after the screening.
+        used = replace(self.run_.main, seeds=(704, 723, 100))
+        asked = replace(self.screened.asked, plan=others[0])
+        with self.assertRaisesRegex(ts.RoundStop, "another plan of the rounds"):
+            ts.state(replace(self.screened, asked=asked, main=used))
+        with self.assertRaisesRegex(ts.RoundStop, "another plan of the rounds"):
+            ts.seal_main(replace(self.screened, asked=asked), used.seeds)
+        with self.assertRaisesRegex(ts.RoundStop, "used before"):
+            replace(self.screened, main=used)
 
     def test_the_plan_of_the_ticket(self):
         real = ts.Sizes()

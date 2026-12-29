@@ -275,10 +275,14 @@ def main_left(
     return [*left, _seconds(verdict) * blocks / SCREENING_BLOCKS]
 
 
-def blocks_for(deviation: float, least: int = 200, most: int = 500) -> int:
-    """K of the main comparison: 7.84 SD² / 9, rounded up, within 200 and 500."""
-    exact = Fraction(_seconds(deviation))
-    return min(most, max(least, ceil(Fraction(784, 100) * exact * exact / 9)))
+def blocks_for(variance: Fraction, least: int = 200, most: int = 500) -> int:
+    """K of the main comparison: 7.84 SD² / 9, rounded up, within 200 and 500.
+
+    Only an exact SD² is taken: a rounded one can add a block where K is whole.
+    """
+    if type(variance) is not Fraction or variance < 0:
+        raise PlanStop("not an exact variance")
+    return min(most, max(least, ceil(Fraction(784, 100) * variance / 9)))
 
 
 def may_start(used: float, left: Sequence[float], limit: float) -> bool:
