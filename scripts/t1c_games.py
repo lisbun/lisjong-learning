@@ -79,6 +79,11 @@ class Player:
     ) -> None:
         if spec.own != canonical_line(own_document(seat.models.digests(), seat.stable)):
             raise GameStop("the plan names another model or parent")
+        against_stable = type(spec) is stable_games.StableGameSpec
+        if seat.compare is not against_stable:
+            raise GameStop("the parent is compared against Stable, and only there")
+        if against_stable and spec.stable != canonical_line(dict(seat.stable)):
+            raise GameStop("the opponent is not the parent of the networks")
         self._spec, self._seat = spec, seat
         self._policies: dict[int, tp.NetworkPolicy] = {}
         self._games = kind(spec, self._policy, wheel_path=wheel_path, check=check)

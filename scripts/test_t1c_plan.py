@@ -269,15 +269,16 @@ class StableTimeTest(unittest.TestCase):
 
     def test_the_number_of_blocks(self):
         for deviation, blocks in (
-            (0.0, 200),
-            (15.0, 200),
-            (17.0, 252),
-            (19.0, 315),
-            (24.0, 500),
+            (0, 200),
+            (15, 200),
+            (17, 252),
+            (19, 315),
+            (24, 500),
         ):
-            self.assertEqual(tp.blocks_for(deviation), blocks)
-        with self.assertRaises(tp.PlanStop):
-            tp.blocks_for(float("nan"))
+            self.assertEqual(tp.blocks_for(Fraction(deviation**2)), blocks)
+        for wrong in (float("nan"), 450.0, 450, Fraction(-1)):
+            with self.subTest(wrong=wrong), self.assertRaises(tp.PlanStop):
+                tp.blocks_for(wrong)
 
     def test_may_start(self):
         self.assertTrue(tp.may_start(0.0, [100.0, 900.0], 1_200))
