@@ -73,6 +73,7 @@ class Stop:
     reasons: tuple[str, ...]
     before_a_step: bool
     jump: tuple[float, float] | None = None  # the last look before, the first after
+    elapsed: float = 0.0  # by its other clock, read a moment later
 
 
 @dataclass(frozen=True)
@@ -123,6 +124,8 @@ def used_seconds(evidence: Evidence) -> float:
     if end is None:
         raise NoRetry("nothing says when it was over")
     elapsed = evidence.ticks[-1].elapsed if evidence.ticks else 0.0
+    if evidence.stop:
+        elapsed = max(elapsed, evidence.stop.elapsed)
     return max(end - evidence.started, elapsed)
 
 

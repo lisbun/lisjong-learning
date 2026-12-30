@@ -48,7 +48,9 @@ def evidence(config: tc.Config, one: store.Attempt) -> retry.Evidence:
         ubuntu_boot=(one.boot, BOOT_ID.read_text().strip()),
         windows_boot=started.windows_boot,
         stop=ended
-        and retry.Stop(ended.time, ended.reasons, ended.before_a_step, ended.jump),
+        and retry.Stop(
+            ended.time, ended.reasons, ended.before_a_step, ended.jump, ended.elapsed
+        ),
         ticks=store.ticks(one.folder(root)),
         seen=[retry.Seen(**json.loads(line)) for line in lines],
         events=[
@@ -82,8 +84,6 @@ def judge(config: tc.Config) -> limits.Judged:
         now=time.time(),
     )
     seconds = retry.used_seconds(found)
-    if ended := limits.read_end(root, one):
-        seconds = max(seconds, limits._took(one, ended))  # by its other clock
     record = limits.Judged(one.number, one.digest, cause.value, seconds)
     limits.judge(root, record)
     return record

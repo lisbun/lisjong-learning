@@ -109,6 +109,22 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual(tj.judge(self.config).used_seconds, 703.0 + later)
                 self.assertEqual(limits.within(self.root).total, 703.0 + later + 7)
 
+    def test_the_longer_time_has_to_fit(self):
+        for limit, fine in ((710.001, True), (710.0, False)):  # 7 were the checks
+            with (
+                self.subTest(limit=limit),
+                mock.patch.object(tj.plan, "SEGMENT_SECONDS", limit),
+            ):
+                self.setUp()
+                self.attempt(
+                    lambda one: replace(self.slept(one), elapsed=703.001), SLEPT
+                )
+                if fine:
+                    tj.judge(self.config)
+                else:
+                    with self.assertRaisesRegex(retry.NoRetry, "a limit is exceeded"):
+                        tj.judge(self.config)
+
     def test_a_power_cut(self):
         self.attempt(None, CUT)
         self.boot.write_text("ubuntu-2\n")
