@@ -1,5 +1,6 @@
 """T1 stage C: what every attempt used, and whether the next segment may still start.
 
+    ROOT/starts/000001.json    what it took to prepare the attempt, and what it runs under
     ROOT/ends/000001.json      how the launcher ended the attempt: its last word
     ROOT/judged/000001.json    the cause of a stop that came from outside, and the seconds
 
@@ -51,6 +52,19 @@ def part(segment: str) -> str:
 
 
 @dataclass(frozen=True)
+class Start:
+    """Written before any process of the attempt runs."""
+
+    attempt: int
+    attempt_digest: str
+    prepared_seconds: float  # for the checks before the attempt was recorded
+    allowed_seconds: float
+    windows_boot: float  # as the watcher says
+    config: str
+    bindings: Mapping[str, Mapping]  # to the ledger, by split
+
+
+@dataclass(frozen=True)
 class End:
     """`t1c_retry.Stop`, and what the next attempt has to count."""
 
@@ -93,13 +107,20 @@ def _read(root: Path, folder: str, one: store.Attempt, kind: type):
     value, _ = store._load(path)
     if value.keys() != kind.__dataclass_fields__.keys():
         raise store.Broken("a record with other fields")
-    found = _checked_end(value) if kind is End else Judged(**value)
+    found = _checked_end(value) if kind is End else kind(**value)
     if (found.attempt, found.attempt_digest) != (one.number, one.digest):
         raise store.Broken("a record of another attempt")
     if kind is Judged and not (
         store._text(found.cause) and store._amount(found.used_seconds)
     ):
         raise store.Broken("a judgement with a value of another kind")
+    if kind is Start and not (
+        all(map(store._amount, (found.prepared_seconds, found.allowed_seconds)))
+        and store._amount(found.windows_boot)
+        and store._text(found.config)
+        and type(found.bindings) is dict
+    ):
+        raise store.Broken("a start with a value of another kind")
     return found
 
 
@@ -118,6 +139,14 @@ def _checked_end(value: dict) -> End:
     ):
         raise store.Broken("an end with a value of another kind")
     return End(**value | {"reasons": tuple(reasons), "jump": jump and tuple(jump)})
+
+
+def start(root: Path, record: Start) -> None:
+    _write(root, "starts", _last(root, record), record)
+
+
+def read_start(root: Path, one: store.Attempt) -> Start | None:
+    return _read(root, "starts", one, Start)
 
 
 def end(root: Path, record: End) -> None:
@@ -158,7 +187,12 @@ def _took(one: store.Attempt, ended: End) -> float:
 
 
 def spent(root: Path, one: store.Attempt) -> float:
-    """The seconds of a settled attempt."""
+    """The seconds of a settled attempt, with the checks that came before it."""
+    started = read_start(root, one)
+    return _spent(root, one) + (started.prepared_seconds if started else 0.0)
+
+
+def _spent(root: Path, one: store.Attempt) -> float:
     ended, judged = read_end(root, one), _read(root, "judged", one, Judged)
     ticks = store.ticks(one.folder(root))
     least = max(

@@ -181,6 +181,37 @@ class UsedTest(Case):
                 stage.end(one, 100.0, elapsed=elapsed)
                 self.assertEqual(tl.used(stage.root).total, expected)
 
+    def test_the_checks_before_the_attempt_count(self):
+        """In the limits, and in what is fixed for each segment."""
+        good = {"windows_boot": 5.0, "config": "c", "bindings": {"MAIN": {}}}
+        for prepared in (0.0, 40.0):
+            stage = self.new()
+            one = stage.begin("measure-stable")
+            given = {"prepared_seconds": prepared, "allowed_seconds": 9.0, **good}
+            started = tl.Start(1, one.digest, **given)
+            tl.start(stage.root, started)
+            self.assertEqual(tl.read_start(stage.root, one), started)
+            times = {"games": 60.0, "slowest_block": 30.0}
+            stage.results(one, times={"counts": {"hanchans": 24}, "seconds": times})
+            stage.end(one, 100.0)
+            with self.subTest(prepared=prepared):
+                self.assertEqual(tl.used(stage.root).total, 100.0 + prepared)
+                played = tl._played(tl._needed(stage.root, "measure-stable"))
+                self.assertEqual(played.fixed, 40.0 + prepared)
+        for change in (
+            {"prepared_seconds": -1.0},
+            {"allowed_seconds": None},
+            {"windows_boot": True},
+            {"config": ""},
+            {"bindings": []},
+            {"attempt_digest": "0" * 64},
+        ):
+            stage = self.new()
+            one = stage.begin("measure")
+            record = {"attempt": 1, "attempt_digest": one.digest, **given, **change}
+            with self.subTest(change=change), self.assertRaises(store.Broken):
+                tl.start(stage.root, tl.Start(**record))
+
     def test_an_attempt_without_a_last_word(self):
         """Also a segment that was confirmed: its time is not known, nor the cause."""
         stage = self.stage
