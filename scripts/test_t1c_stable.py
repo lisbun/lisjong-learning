@@ -24,6 +24,7 @@ from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.log_answers import analyzing
 
 from scripts import t1c_games as tg
+from scripts import t1c_limits as limits
 from scripts import t1c_plan as plan
 from scripts import t1c_policy as tp
 from scripts import t1c_rounds as rounds
@@ -133,8 +134,13 @@ def begin(run: ts.Run) -> store.Attempt:
 
 
 def go(run: ts.Run) -> dict:
+    """With the last word of a launcher that counts 1,000 seconds for everything."""
+    one = begin(run)
     with mock.patch.object(rounds, "state", the_rounds):
-        return ts.perform(run, begin(run))
+        said = ts.perform(run, one)
+    time_ = one.started + 1_000
+    limits.end(run.root, limits.End(one.number, one.digest, time_, 1_000, 0))
+    return said
 
 
 def copied(run: ts.Run, name: str) -> ts.Run:
@@ -225,6 +231,27 @@ class StableComparisonTest(unittest.TestCase):
         self.assertGreater(len(set(points)), 1)
         self.assertEqual(found["judged"]["blocks"], 3)
         self.assertEqual(ts.state(self.run_).verdict, found["judged"]["verdict"])
+
+    def test_the_rest_is_estimated_from_these_records(self):
+        """`t1c_limits` finds in the real results what its own tests make up."""
+        root, said = self.run_.root, {s["segment"]: s for s in self.said}
+        for segment, blocks in {
+            **{"measure-stable": 2, "screening": 2, "main-1": 2, "main-2": 1}
+        }.items():
+            seconds = said[segment]["seconds"]
+            found = limits._played(limits._needed(root, segment))
+            with self.subTest(segment=segment):
+                self.assertEqual(found.blocks, blocks)
+                self.assertEqual(found.slowest, seconds["slowest_block"])
+                self.assertEqual(found.game_seconds, seconds["games"])
+                self.assertAlmostEqual(found.fixed, 1_000 - seconds["games"])
+        judged = limits._needed(root, "screening-verdict")
+        self.assertEqual(judged.read("verdict")["judged"]["next_blocks"], 3)
+        left = limits.left(self.before_retry.root, "screening", 9.0)
+        seconds = said["measure-stable"]["seconds"]
+        first = 5 * seconds["slowest_block"] + 1_000 - seconds["games"]
+        self.assertAlmostEqual(left[0], first)
+        self.assertEqual(left[1:], [9.0])
 
     def test_the_diagnostics(self):
         found = ts.result(self.run_)["diagnostics"]

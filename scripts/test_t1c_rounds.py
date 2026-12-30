@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from unittest import mock
@@ -23,6 +24,7 @@ from lisjong_arena.miai_teacher.errors import TeacherStop
 from lisjong_arena.miai_teacher.log_answers import analyzing
 from lisjong_arena.miai_teacher.own_seat import teacher_script
 
+from scripts import t1c_limits as limits
 from scripts import t1c_plan as plan
 from scripts import t1c_policy as tp
 from scripts import t1c_rounds as rounds
@@ -116,7 +118,12 @@ def begin(run: rounds.Run) -> store.Attempt:
 
 
 def go(run: rounds.Run) -> dict:
-    return rounds.perform(run, begin(run))
+    """With the last word of a launcher that counts 1,000 seconds for everything."""
+    one = begin(run)
+    said = rounds.perform(run, one)
+    time_ = one.started + 1_000
+    limits.end(run.root, limits.End(one.number, one.digest, time_, 1_000, 0))
+    return said
 
 
 def _slow(_run, number: int, seconds: float) -> int:
@@ -238,6 +245,53 @@ class RoundsTest(unittest.TestCase):
         self.assertEqual(len(self.first.models), 2)
         self.assertEqual(verdict["added"], len(self.first.learned.added))
         self.assertEqual({k.round for k in self.first.learned.added}, {1})
+
+    def test_the_rest_is_estimated_from_these_records(self):
+        """`t1c_limits` finds in the real results what its own tests make up."""
+        self.said_ = {said["segment"]: said for said in self.said}
+        measured, again = self.said_["measure"], self.said_["repeat-m0"]
+        found = limits._measured(self.run_.root)
+        seconds, sets = measured["seconds"], self._sets("measure")
+        self.assertEqual(found.block, seconds["slowest_block"])
+        self.assertEqual(found.ask, seconds["asking"] / 12)
+        self.assertEqual(found.decisions["turn"], Fraction(sets["counts"]["turn"], 12))
+        steps = ("games", "asking", "sets")
+        self.assertAlmostEqual(
+            found.fixed_front, 1_000 - sum(seconds[s] for s in steps)
+        )
+        fits = {h: again["seconds"][f"fit_{h}"] for h in tp.HEADS}
+        for head, taken in fits.items():
+            count = plan.BASE[head] * plan.EPOCHS[head]
+            self.assertAlmostEqual(found.unit[head], taken / count)
+        compared = again["counts"]["compared"]
+        self.assertEqual(found.compare, again["seconds"]["compare"] / compared)
+        for update, (run, said, _) in self.ends.items():
+            with self.subTest(update=update):
+                one, two = limits._rounds(run.root)
+                counts = [self._sets(f"round-{n}-front")["counts"] for n in (1, 2)]
+                for found, count in zip((one, two), counts, strict=True):
+                    added = {h: count.get(h, 0) for h in plan.EPOCHS}
+                    self.assertEqual((found.front_seconds, found.added), (1_000, added))
+                self.assertEqual((one.back.compared, one.back.updated), (0, True))
+                self.assertIs(two.back.updated, update)
+                self.assertEqual(two.back.compared, said["counts"]["compared"])
+                booked = [v for k, v in said["seconds"].items() if k != "earlier"]
+                self.assertAlmostEqual(two.back.fixed, 1_000 - sum(booked))
+                if update:
+                    trained = {
+                        h: plan.BASE[h] + sum(c.get(h, 0) for c in counts)
+                        for h in plan.EPOCHS
+                    }
+                    self.assertEqual(two.back.trained, trained)
+                    left = limits.left(run.root, "round-3-front", 1.0)
+                    self.assertEqual((len(left), left[0]), (2, 1_000))
+                else:
+                    with self.assertRaises(limits.LimitStop):
+                        limits.left(run.root, "round-3-front", 1.0)
+
+    def _sets(self, segment: str) -> dict:
+        run = self.ends[True][0]
+        return json.loads(rounds._read(run, rounds._last(run, segment), "sets"))
 
     def test_an_update_learns_from_every_round(self):
         run, said, at = self.ends[True]
