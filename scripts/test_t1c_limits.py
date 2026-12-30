@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
+from unittest import mock
 
 from scripts import t1c_limits as tl
 from scripts import t1c_plan as plan
@@ -26,6 +27,12 @@ def fits(counts: dict, unit: float) -> dict[str, float]:
     return {f"fit_{h}": counts[h] * plan.EPOCHS[h] * unit for h in plan.EPOCHS}
 
 
+def started(one: store.Attempt, **change) -> tl.Start:
+    given = {"prepared_seconds": 0.0, "allowed_seconds": 9.0, "windows_boot": 5.0}
+    given |= {"attempt_digest": one.digest, "config": "c", "bindings": {"MAIN": {}}}
+    return tl.Start(**{"attempt": one.number, **given, **change})
+
+
 class Stage:
     """Records as the segments and the launcher leave them, with chosen times."""
 
@@ -33,9 +40,12 @@ class Stage:
         (root / "journal").mkdir(parents=True)
         self.root, self.now = root, 1_000_000.0
 
-    def begin(self, segment: str, used: float | None = None, stored=0) -> store.Attempt:
+    def begin(
+        self, segment: str, used: float | None = None, stored=0, prepared=0.0
+    ) -> store.Attempt:
+        """`prepared` is None: the record of the start is missing."""
         total = tl.used(self.root).total if used is None else used
-        return store.begin(
+        one = store.begin(
             self.root,
             segment,
             inputs="i",
@@ -45,6 +55,9 @@ class Stage:
             started=self.now,
             boot="b",
         )
+        if prepared is not None:
+            tl.start(self.root, started(one, prepared_seconds=prepared))
+        return one
 
     def results(self, one: store.Attempt, **documents) -> None:
         folder = one.folder(self.root)
@@ -118,7 +131,8 @@ class Stage:
         return tl.left(self.root, segment, JUDGEMENT)
 
     def may(self, segment: str, **more) -> float:
-        given = {"judgement": JUDGEMENT, "now": self.now, "stored": 0, **more}
+        given = {"judgement": JUDGEMENT, "now": self.now, "stored": 0, "prepared": 0.0}
+        given |= more
         return tl.may_start(self.root, segment, **given)
 
 
@@ -180,6 +194,94 @@ class UsedTest(Case):
                 stage.results(one, times={})
                 stage.end(one, 100.0, elapsed=elapsed)
                 self.assertEqual(tl.used(stage.root).total, expected)
+
+    def test_the_checks_before_the_attempt_count(self):
+        """In the limits, and in what is fixed for each segment."""
+        for prepared in (0.0, 40.0):
+            stage = self.new()
+            one = stage.begin("measure-stable", prepared=prepared)
+            record = started(one, prepared_seconds=prepared)
+            self.assertEqual(tl.read_start(stage.root, one), record)
+            times = {"games": 60.0, "slowest_block": 30.0}
+            stage.results(one, times={"counts": {"hanchans": 24}, "seconds": times})
+            stage.end(one, 100.0)
+            with self.subTest(prepared=prepared):
+                self.assertEqual(tl.used(stage.root).total, 100.0 + prepared)
+                played = tl._played(tl._needed(stage.root, "measure-stable"))
+                self.assertEqual(played.fixed, 40.0 + prepared)
+        for change in (
+            {"prepared_seconds": -1.0},
+            {"allowed_seconds": None},
+            {"windows_boot": True},
+            {"config": ""},
+            {"bindings": []},
+            {"attempt_digest": "0" * 64},
+        ):
+            stage = self.new()
+            one = stage.begin("measure", prepared=None)
+            with self.subTest(change=change), self.assertRaises(store.Broken):
+                tl.start(stage.root, started(one, **change))
+
+    def test_a_start_that_is_missing_is_not_zero_seconds(self):
+        """28,700 seconds and 101 for the checks: too long, and it has to show."""
+        for prepared, error in ((101.0, tl.LimitStop), (100.0, None)):
+            stage = self.new()
+            one = stage.begin("measure", prepared=prepared)
+            stage.results(one, times={})
+            stage.end(one, 28_700.0)
+            with self.subTest(prepared=prepared):
+                if error:
+                    with self.assertRaises(error):
+                        tl.within(stage.root)
+                else:
+                    tl.within(stage.root)
+            (stage.root / "starts/000001.json").unlink()
+            for ask in (tl.within, tl.used):
+                with self.assertRaisesRegex(store.Broken, "no record of its start"):
+                    ask(stage.root)
+            with self.assertRaisesRegex(store.Broken, "no record of its start"):
+                stage.may("repeat-m0")
+        stage = self.new()
+        one = stage.begin("measure", prepared=None)
+        judged = tl.Judged(1, one.digest, "power loss or restart", 50.0)
+        with self.assertRaisesRegex(store.Broken, "no record of its start"):
+            tl.judge(stage.root, judged)
+
+    def test_the_checks_of_now_have_to_fit_too(self):
+        """55,800 seconds are used, and 25,390 are left: 30,468 with the spare."""
+        used = mock.Mock(
+            seconds={tl.ASKING: 0.0, tl.STABLE: 55_800.0}, stored_bytes=0, attempts=()
+        )
+        rest = [5_000.0, 20_390.0]
+        with (
+            mock.patch.object(tl, "within", lambda _root: used),
+            mock.patch.object(tl, "left", lambda *_: rest),
+        ):
+            self.assertEqual(self.stage.may("main-1", prepared=132.0), 28_668.0)
+            for prepared in (133.0, 180.0, -1.0, float("nan"), None):
+                with self.subTest(prepared=prepared), self.assertRaises(tl.LimitStop):
+                    self.stage.may("main-1", prepared=prepared)
+            used.seconds[tl.STABLE], rest[:] = 0.0, [23_900.0]  # 28,680
+            self.assertEqual(self.stage.may("main-1", prepared=120.0), 28_680.0)
+            with self.assertRaisesRegex(tl.LimitStop, "after its checks"):
+                self.stage.may("main-1", prepared=121.0)
+
+    def test_the_checks_are_not_behind_the_attempt_on_the_calendar(self):
+        for took, error in ((40.0, None), (51.0, tl.LimitStop)):
+            stage = self.new()
+            one = stage.begin("round-1-front")
+            stage.results(one, times={})
+            stage.end(one, 10.0)
+            stage.now += tl.DAYS - 60.0  # fifty seconds are left
+            one = stage.begin("round-1-back", prepared=30.0)
+            stage.results(one, times={})
+            stage.end(one, took)
+            with self.subTest(took=took):
+                if error:
+                    with self.assertRaisesRegex(error, "last day"):
+                        tl.within(stage.root)
+                else:
+                    tl.within(stage.root)
 
     def test_an_attempt_without_a_last_word(self):
         """Also a segment that was confirmed: its time is not known, nor the cause."""

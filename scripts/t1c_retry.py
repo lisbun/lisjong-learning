@@ -17,6 +17,7 @@ TOGETHER = 30.0  # seconds without a sign that are still no stop
 LAG = 20.0  # a tick this old has to be known to the watcher: two beats
 LOOKS_APART = 15.0  # the launcher looks every ten; a sleep explains all but this
 SECOND = 1.0  # what a clock or the text of 6008 may cut off
+CLOCKS = 5.0  # Ubuntu's clock ran 1.2 ahead of Windows, and was then set back
 NEAR = 60.0  # between an event of the Windows log and what it has to explain
 CLOCK_JUMP, NO_MAINS = "clock jump", "not on mains power"
 
@@ -160,6 +161,25 @@ def _unplugged(stop: Stop, events: Sequence[WindowsEvent]) -> bool:
     return stop.before_a_step and latest is not None and latest.on_mains is False
 
 
+def no_look(attempt: int, windows_boot: float, started: float) -> Seen:
+    """What comes before the first look of the watcher at this attempt."""
+    return Seen(attempt, windows_boot, started - CLOCKS, 0)
+
+
+def follows(one: Seen, look: Seen, ticks: Sequence[Tick]) -> None:
+    """`look` comes after `one` and saw what was there. The launcher asks it, too."""
+    if (look.attempt, look.windows_boot) != (one.attempt, one.windows_boot):
+        raise NoRetry("the watcher saw another attempt or another start")
+    if look.time < one.time or look.sequence < one.sequence:
+        raise NoRetry("the watcher went backwards")
+    if look.sequence > len(ticks):
+        raise NoRetry("the watcher saw a tick that is gone")
+    if look.sequence and ticks[look.sequence - 1].time > look.time + CLOCKS:
+        raise NoRetry("the watcher saw a tick before it was there")
+    if sum(t.time <= look.time - LAG for t in ticks) > look.sequence:
+        raise NoRetry("the watcher did not see the ticks")
+
+
 def _watched(evidence: Evidence) -> None:
     """Both records are whole up to the stop, for whatever cause.
 
@@ -191,18 +211,9 @@ def _watched(evidence: Evidence) -> None:
     gaps([evidence.started, *(t.time for t in ticks), ended])
     gaps([evidence.started, *(s.time for s in seen if s.time <= ended), ended])
 
-    before = Seen(evidence.attempt, evidence.windows_boot, evidence.started, 0)
+    before = no_look(evidence.attempt, evidence.windows_boot, evidence.started)
     for one, look in zip((before, *seen), seen, strict=False):
-        if (look.attempt, look.windows_boot) != (before.attempt, before.windows_boot):
-            raise NoRetry("the watcher saw another attempt or another start")
-        if look.time < one.time or look.sequence < one.sequence:
-            raise NoRetry("the watcher went backwards")
-        if look.sequence > len(ticks):
-            raise NoRetry("the watcher saw a tick that is gone")
-        if look.sequence and ticks[look.sequence - 1].time > look.time + SECOND:
-            raise NoRetry("the watcher saw a tick before it was there")
-        if sum(t.time <= look.time - LAG for t in ticks) > look.sequence:
-            raise NoRetry("the watcher did not see the ticks")
+        follows(one, look, ticks)
 
 
 def _end_of_windows(evidence: Evidence, last: float, boot: float) -> float:
@@ -257,7 +268,9 @@ def _went_down(evidence: Evidence) -> None:
     tick, seen = evidence.ticks[-1], evidence.seen[-1]
     if abs(seen.time - tick.time) > TOGETHER:
         raise NoRetry("the launcher and the watcher did not stop together")
-    end = _end_of_windows(evidence, max(seen.time, tick.time), boot)
+    # Windows wrote the time of the look and of its own end; the tick has another clock.
+    last = max(seen.time, tick.time - CLOCKS + SECOND)
+    end = _end_of_windows(evidence, last, boot)
     if any(end + SECOND < e.time < boot for e in evidence.events):
         raise NoRetry("Windows was still running after its end")
 

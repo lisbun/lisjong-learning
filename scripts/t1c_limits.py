@@ -1,5 +1,6 @@
 """T1 stage C: what every attempt used, and whether the next segment may still start.
 
+    ROOT/starts/000001.json    what it took to prepare the attempt, and what it runs under
     ROOT/ends/000001.json      how the launcher ended the attempt: its last word
     ROOT/judged/000001.json    the cause of a stop that came from outside, and the seconds
 
@@ -51,6 +52,19 @@ def part(segment: str) -> str:
 
 
 @dataclass(frozen=True)
+class Start:
+    """Written before any process of the attempt runs."""
+
+    attempt: int
+    attempt_digest: str
+    prepared_seconds: float  # for the checks before the attempt was recorded
+    allowed_seconds: float
+    windows_boot: float  # as the watcher says
+    config: str
+    bindings: Mapping[str, Mapping]  # to the ledger, by split
+
+
+@dataclass(frozen=True)
 class End:
     """`t1c_retry.Stop`, and what the next attempt has to count."""
 
@@ -93,13 +107,20 @@ def _read(root: Path, folder: str, one: store.Attempt, kind: type):
     value, _ = store._load(path)
     if value.keys() != kind.__dataclass_fields__.keys():
         raise store.Broken("a record with other fields")
-    found = _checked_end(value) if kind is End else Judged(**value)
+    found = _checked_end(value) if kind is End else kind(**value)
     if (found.attempt, found.attempt_digest) != (one.number, one.digest):
         raise store.Broken("a record of another attempt")
     if kind is Judged and not (
         store._text(found.cause) and store._amount(found.used_seconds)
     ):
         raise store.Broken("a judgement with a value of another kind")
+    if kind is Start and not (
+        all(map(store._amount, (found.prepared_seconds, found.allowed_seconds)))
+        and store._amount(found.windows_boot)
+        and store._text(found.config)
+        and type(found.bindings) is dict
+    ):
+        raise store.Broken("a start with a value of another kind")
     return found
 
 
@@ -120,6 +141,17 @@ def _checked_end(value: dict) -> End:
     return End(**value | {"reasons": tuple(reasons), "jump": jump and tuple(jump)})
 
 
+def start(root: Path, record: Start) -> None:
+    _write(root, "starts", _last(root, record), record)
+
+
+def read_start(root: Path, one: store.Attempt) -> Start:
+    """Without it nobody knows how long the checks took: that is not zero seconds."""
+    if (found := _read(root, "starts", one, Start)) is None:
+        raise store.Broken(f"attempt {one.number} has no record of its start")
+    return found
+
+
 def end(root: Path, record: End) -> None:
     """The last word of the launcher. A second one is refused by the name."""
     _write(root, "ends", _last(root, record), record)
@@ -128,6 +160,7 @@ def end(root: Path, record: End) -> None:
 def judge(root: Path, record: Judged) -> None:
     """After `t1c_retry` found the cause. An end in good order needs no judgement."""
     one = _last(root, record)
+    read_start(root, one)
     ended = read_end(root, one)
     if ended and record.used_seconds < _took(one, ended):
         raise store.Broken("less time than the launcher itself counted")
@@ -158,7 +191,12 @@ def _took(one: store.Attempt, ended: End) -> float:
 
 
 def spent(root: Path, one: store.Attempt) -> float:
-    """The seconds of a settled attempt."""
+    """The seconds of a settled attempt, with the checks that came before it."""
+    return read_start(root, one).prepared_seconds + _spent(root, one)
+
+
+def _spent(root: Path, one: store.Attempt) -> float:
+    """Since it was recorded: only this is behind it on the calendar."""
     ended, judged = read_end(root, one), _read(root, "judged", one, Judged)
     ticks = store.ticks(one.folder(root))
     least = max(
@@ -230,7 +268,7 @@ def within(root: Path) -> Used:
     for one, took in found.attempts:
         if took > plan.SEGMENT_SECONDS:
             raise LimitStop(f"attempt {one.number} took longer than a segment may")
-        if end is not None and one.started + took > end:
+        if end is not None and one.started + _spent(root, one) > end:
             raise LimitStop(f"attempt {one.number} ended after the last day")
     for name, limit in LIMITS.items():
         if found.seconds[name] > limit:
@@ -404,10 +442,17 @@ def left(root: Path, segment: str, judgement: float) -> list[float] | None:
 
 
 def may_start(
-    root: Path, segment: str, *, judgement: float, now: float, stored: int
+    root: Path,
+    segment: str,
+    *,
+    judgement: float,
+    prepared: float,
+    now: float,
+    stored: int,
 ) -> float:
-    """The seconds that the segment may take at most. `LimitStop` if it may not start.
+    """The seconds that the segment may take from `now`. `LimitStop` if it may not start.
 
+    `prepared` are the seconds of the checks that led here: used, but not yet recorded.
     Also asked before the seeds of the main comparison are reserved, for `main-1`. The
     whole rest of the part has to fit, into its own time and into the two weeks.
     """
@@ -416,11 +461,16 @@ def may_start(
         raise LimitStop("the segment is over")
     if type(stored) is not int or not before.stored_bytes <= stored < STORED_BYTES:
         raise LimitStop("no space is left, or some of it was given back")
-    seconds, limit = before.seconds[mine], LIMITS[mine]
+    if not store._amount(prepared):
+        raise LimitStop("nobody knows how long the checks took")
+    seconds, limit = before.seconds[mine] + prepared, LIMITS[mine]
     estimate = left(root, segment, judgement)
     if estimate is not None and not plan.may_start(seconds, estimate, limit):
         raise LimitStop("the rest does not fit into the time")
-    allowed = [plan.SEGMENT_SECONDS, limit - seconds]
+    whole = plan.SEGMENT_SECONDS - prepared
+    if estimate is not None and plan.SPARE * Fraction(estimate[0]) > whole:
+        raise LimitStop("the segment does not fit after its checks")
+    allowed = [whole, limit - seconds]
     if (end := _last_day(one for one, _ in before.attempts)) is not None:
         if now < end - DAYS:
             raise LimitStop("the clock went backwards")
