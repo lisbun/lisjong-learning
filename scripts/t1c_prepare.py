@@ -54,21 +54,26 @@ def _fixed(path: Path, digest: str) -> bytes:
     return data
 
 
-def stage_b(artifact: Path, bot) -> tuple[dict[str, str], dict[str, str]]:
-    """(M0, data): digests by head and by file. Of its records only these are opened."""
+def stage_b(artifact: Path, teacher) -> tuple[dict[str, str], dict[str, str]]:
+    """(M0, data): digests by head and by file. Of its records only these are opened.
+
+    `teacher` is the bot as stage B asked it: with the arguments of `analyzing`.
+    """
     listed = _fixed(artifact / "SHA256SUMS", SUMS).decode().splitlines()
     sums = {line[66:]: line[:64] for line in listed}
     frozen = json.loads(_fixed(artifact / OUT / "frozen.json", FROZEN))
     kept = json.loads(_fixed(artifact / OUT / "scope.json", SCOPE))["kept"]
     if tuple(kept) != tt.SCOPE.kept or tuple(frozen["kept"]) != tt.SCOPE.kept:
         raise PrepareStop("stage B kept other actions")
-    if frozen["teacher"] != tr._json_digest(bot.to_document()):
+    if frozen["teacher"] != tr._json_digest(teacher.to_document()):
         raise PrepareStop("stage B had another teacher")
     m0 = {}
     for head in tp.HEADS:
         found, width = frozen["heads"][head], tt.WIDTHS[head]
+        # Stage B chose the epochs of every size and width: {"140-1024": 6, ...}.
+        epochs = found["epochs"].get(f"140-{width}")
         expected = width, plan.EPOCHS[head], plan.BASE[head]
-        if (found["width"], found["epochs"], found["decisions"]) != expected:
+        if (found["width"], epochs, found["decisions"]) != expected:
             raise PrepareStop(f"stage B froze another {head} network")
         name = f"nn-140-{width}-init-0"
         m0[head] = found["models"][name]
@@ -115,8 +120,8 @@ def _common(paths, pins) -> dict:
 
 def asking(local: dict, artifact: Path) -> dict:
     paths = {name: Path(path) for name, path in local["paths"].items()}
-    bot = tr.read_bot(str(paths["bot"]))
-    m0, data = stage_b(artifact, bot)
+    teacher = analyzing(tr.read_bot(str(paths["bot"])))
+    m0, data = stage_b(artifact, teacher)
     sealed = rounds.Plan(
         rounds=tuple(
             tuple(_reserved(paths["ledger"], local["allocations"][split]))
@@ -124,7 +129,7 @@ def asking(local: dict, artifact: Path) -> dict:
         ),
         m0=m0,
         stage_b=data,
-        teacher=rounds._digest(analyzing(bot).to_document()),
+        teacher=rounds._digest(teacher.to_document()),
         **_common(paths, local["pins"]),
     )
     copy(artifact, paths, m0, data)

@@ -17,6 +17,24 @@ from scripts import t1c_teach as tt
 from scripts import test_t1c_step as base
 
 
+def chosen(head: str) -> tuple[dict[str, int], int]:
+    """(epochs, width) as stage B itself writes them, from made-up curves.
+
+    Every size and width has its own best epoch; the width of stage C has the least loss.
+    """
+    sizes = tp.tr.td.CONFIG.plan
+    curves = {}
+    for n in (sizes.tables, sizes.half_tables):
+        for k, w in enumerate(sizes.widths):
+            ours = w == tt.WIDTHS[head]
+            best = plan.EPOCHS[head] if ours and n == sizes.tables else n // 70 + 2 * k
+            curve = [1.0] * sizes.epochs
+            curve[best - 1] = 0.1 if ours else 0.5
+            for init in tp.tr.tp.INITS:
+                curves[tp.tr.tp.model_name(n, w, init)] = curve
+    return tp.tr.decided(curves, sizes)
+
+
 class PrepareTest(base.StepTest):
     """With the computer, the ledger and the teacher of the tests of the step."""
 
@@ -25,14 +43,17 @@ class PrepareTest(base.StepTest):
         self.artifact = self.top / "artifact"
         self.out = self.top / "made.json"
         self.frozen = {"kept": list(tt.SCOPE.kept), "heads": {}}
-        self.frozen["teacher"] = tp.tr._json_digest(base.BOT.to_document())
+        # The teacher of stage B's own run, which asks for the probabilities.
+        teacher = tp.tr.Run.teacher(mock.Mock(bot="bot"))
+        self.frozen["teacher"] = tp.tr._json_digest(teacher.to_document())
         self.files = {}
         for head, width in tt.WIDTHS.items():
             name, data = f"nn-140-{width}-init-0", f"weights of {head}".encode()
             self.files[f"{tp.OUT}/models/{head}/{name}"] = data
+            epochs, best = chosen(head)
             self.frozen["heads"][head] = {
-                "width": width,
-                "epochs": plan.EPOCHS[head],
+                "width": best,
+                "epochs": epochs,
                 "decisions": plan.BASE[head],
                 "models": {name: store.digest(data)},
             }
@@ -81,6 +102,8 @@ class PrepareTest(base.StepTest):
         for head, own in run.plan.m0.items():
             self.assertEqual(store.digest((run.m0 / f"{head}.bin").read_bytes()), own)
         tt.stage_b_data(run.stage_b, run.plan.stage_b)
+        asked = tp.analyzing(base.BOT).to_document()
+        self.assertEqual(run.plan.teacher, rounds._digest(asked))
         self.assertEqual(run.plan.stable["policy_identity"], tp.STABLE)
         self.assertFalse(any("answers" in str(p) for p in self.top.rglob("*")))
         with self.assertRaises(FileExistsError):
@@ -88,11 +111,18 @@ class PrepareTest(base.StepTest):
 
     def test_another_stage_b(self):
         heads = self.frozen["heads"]
+        epochs = heads["turn"]["epochs"]
+        self.assertEqual(len(set(epochs.values())), 4)
+        plain = tp.tr._json_digest(base.BOT.to_document())
         for change in (
             {"kept": ["discard"]},
             {"teacher": "0" * 64},
+            {"teacher": plain},
             {"heads": heads | {"turn": heads["turn"] | {"width": 256}}},
-            {"heads": heads | {"turn": heads["turn"] | {"epochs": 5}}},
+            {
+                "heads": heads
+                | {"turn": heads["turn"] | {"epochs": epochs | {"140-1024": 5}}}
+            },
             {"heads": heads | {"turn": heads["turn"] | {"decisions": 1}}},
             {
                 "heads": heads
