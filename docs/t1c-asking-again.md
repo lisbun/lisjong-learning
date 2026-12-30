@@ -22,8 +22,8 @@
 | `scripts/t1c_config.py` | 1つの設定ファイルと、起動役・見張りが交換するファイルの読み書き。標準ライブラリだけ |
 | `scripts/t1c_step.py` | 1区間を行うprocess。版・台帳・確定記録を確かめ、次の区間を答える、行う、最後に結果を出す |
 | `scripts/t1c_launch.py` | 起動役。区間を順に始め、10秒ごとに記録し、止め、終了記録を書く |
-
-まだ無いもの：Windows側の見張り、停止の原因を判定して記録するscript。
+| `scripts/t1c_watch.py` | Windows側の見張りと、Windowsの記録の書き出し。Windowsの標準のPythonで動く |
+| `scripts/t1c_judge.py` | 止まった試行の証拠を集め、環境が原因と認めた時だけ記録する |
 
 ## 方策
 
@@ -200,6 +200,22 @@ python -B -m scripts.t1c_step report CONFIG           その部分が終わっ�
 試験（`scripts/test_t1c_launch.py`）は、本物のsystemdのscopeと、小さな代わりのprocess、代わりの見張りを使う。時計を
 進めて作ったスリープの記録が、`t1c_retry` でスリープと認められることも確かめる。
 
+## 見張りと、停止の後
+
+```text
+（Windows）python -B -m scripts.t1c_watch watch FOLDER     起動役より先に始め、最後まで動かす
+（Windows）python -B -m scripts.t1c_watch events FOLDER    止まった後。FOLDER/events.json を作り直す
+（WSL）    python -B -m scripts.t1c_judge CONFIG           認めれば judged/ に記録する
+```
+
+- `FOLDER` は設定の `watch` と同じ場所（Windows側のフォルダ）。見張りはUbuntuのファイルを直接は読まない。
+- 見張りが動いている間は、Windowsが自動でスリープしないように頼む。設定は変えず、終われば元に戻る。手でのスリープや、
+  ふたを閉じた時は防がない。
+- 電源断・再起動の後は、**見張りを再開する前に** `events` と `t1c_judge` を済ませる。先に見張りを始めると、止まった
+  試行の記録に新しい起動の行が加わり、正しい復帰も認められなくなる。
+- `t1c_judge` が認めなければ何も書かない。段階Cはそこで終わる。認めた時は、原因と使用時間を#155に報告してから
+  `--retry` で始める。区間が確定した直後の停止なら、回数は減らず、`--retry` も要らない。
+
 ## 台帳との照合
 
 - 予約は5つ：聞き直しの各回（`ROUND-1`〜`3`）、足切り（`SCREENING`）、本比較（`MAIN`）。所有者のIssue、手順の名前、用途、
@@ -260,6 +276,6 @@ python -B -m scripts.t1c_step report CONFIG           その部分が終わっ�
 ## 限界
 
 - 電源を実際に切る試験はしていない。強制終了と、失われうるファイルの状態を作って確かめた。
-- 6008の本文の時刻がどのくらい正確かは、確かめられていない（手元のWindowsの記録に実例がない）。実際より前の時刻が
+- 6008の本文の時刻がどのくらい正確かは、確かめられていない（手元の実例は1件だけ）。実際より前の時刻が
   書かれるPCでは、本当の電源断でもやり直せない。安全な側に倒れるが、段階Cはそこで終わる。
 - 再起動の依頼から、起動役の停止、13までの間が60秒を超えた時も、やり直せない。
