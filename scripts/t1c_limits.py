@@ -145,8 +145,11 @@ def start(root: Path, record: Start) -> None:
     _write(root, "starts", _last(root, record), record)
 
 
-def read_start(root: Path, one: store.Attempt) -> Start | None:
-    return _read(root, "starts", one, Start)
+def read_start(root: Path, one: store.Attempt) -> Start:
+    """Without it nobody knows how long the checks took: that is not zero seconds."""
+    if (found := _read(root, "starts", one, Start)) is None:
+        raise store.Broken(f"attempt {one.number} has no record of its start")
+    return found
 
 
 def end(root: Path, record: End) -> None:
@@ -157,6 +160,7 @@ def end(root: Path, record: End) -> None:
 def judge(root: Path, record: Judged) -> None:
     """After `t1c_retry` found the cause. An end in good order needs no judgement."""
     one = _last(root, record)
+    read_start(root, one)
     ended = read_end(root, one)
     if ended and record.used_seconds < _took(one, ended):
         raise store.Broken("less time than the launcher itself counted")
@@ -188,11 +192,11 @@ def _took(one: store.Attempt, ended: End) -> float:
 
 def spent(root: Path, one: store.Attempt) -> float:
     """The seconds of a settled attempt, with the checks that came before it."""
-    started = read_start(root, one)
-    return _spent(root, one) + (started.prepared_seconds if started else 0.0)
+    return read_start(root, one).prepared_seconds + _spent(root, one)
 
 
 def _spent(root: Path, one: store.Attempt) -> float:
+    """Since it was recorded: only this is behind it on the calendar."""
     ended, judged = read_end(root, one), _read(root, "judged", one, Judged)
     ticks = store.ticks(one.folder(root))
     least = max(
@@ -264,7 +268,7 @@ def within(root: Path) -> Used:
     for one, took in found.attempts:
         if took > plan.SEGMENT_SECONDS:
             raise LimitStop(f"attempt {one.number} took longer than a segment may")
-        if end is not None and one.started + took > end:
+        if end is not None and one.started + _spent(root, one) > end:
             raise LimitStop(f"attempt {one.number} ended after the last day")
     for name, limit in LIMITS.items():
         if found.seconds[name] > limit:
@@ -438,10 +442,17 @@ def left(root: Path, segment: str, judgement: float) -> list[float] | None:
 
 
 def may_start(
-    root: Path, segment: str, *, judgement: float, now: float, stored: int
+    root: Path,
+    segment: str,
+    *,
+    judgement: float,
+    prepared: float,
+    now: float,
+    stored: int,
 ) -> float:
-    """The seconds that the segment may take at most. `LimitStop` if it may not start.
+    """The seconds that the segment may take from `now`. `LimitStop` if it may not start.
 
+    `prepared` are the seconds of the checks that led here: used, but not yet recorded.
     Also asked before the seeds of the main comparison are reserved, for `main-1`. The
     whole rest of the part has to fit, into its own time and into the two weeks.
     """
@@ -450,11 +461,16 @@ def may_start(
         raise LimitStop("the segment is over")
     if type(stored) is not int or not before.stored_bytes <= stored < STORED_BYTES:
         raise LimitStop("no space is left, or some of it was given back")
-    seconds, limit = before.seconds[mine], LIMITS[mine]
+    if not store._amount(prepared):
+        raise LimitStop("nobody knows how long the checks took")
+    seconds, limit = before.seconds[mine] + prepared, LIMITS[mine]
     estimate = left(root, segment, judgement)
     if estimate is not None and not plan.may_start(seconds, estimate, limit):
         raise LimitStop("the rest does not fit into the time")
-    allowed = [plan.SEGMENT_SECONDS, limit - seconds]
+    whole = plan.SEGMENT_SECONDS - prepared
+    if estimate is not None and plan.SPARE * Fraction(estimate[0]) > whole:
+        raise LimitStop("the segment does not fit after its checks")
+    allowed = [whole, limit - seconds]
     if (end := _last_day(one for one, _ in before.attempts)) is not None:
         if now < end - DAYS:
             raise LimitStop("the clock went backwards")

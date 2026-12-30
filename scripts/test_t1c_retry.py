@@ -69,6 +69,61 @@ UNPLUGGED = replace(
 )
 
 
+def ahead(evidence: tr.Evidence, by: float) -> tr.Evidence:
+    """The clock of Ubuntu shows more than that of Windows."""
+    stop = evidence.stop
+    if stop:
+        jump = stop.jump and tuple(time + by for time in stop.jump)
+        stop = replace(stop, time=stop.time + by, jump=jump)
+    told = tuple(replace(t, time=t.time + by) for t in evidence.ticks)
+    return replace(evidence, started=evidence.started + by, ticks=told, stop=stop)
+
+
+class ClocksTest(unittest.TestCase):
+    def test_two_clocks_that_differ_a_little(self):
+        """The watcher reads a tick at once, and it is from the future."""
+        for name in ("POWER", "RESTART", "SLEEP"):
+            evidence = globals()[name]
+            for by in (-1.2, 1.2, 2.9):
+                close = ahead(replace(evidence, seen=seen(100, 0.1)), by)
+                with self.subTest(name=name, by=by):
+                    tr.cause(close)
+
+    def test_not_more_than_that(self):
+        with self.assertRaisesRegex(tr.NoRetry, "before it was there"):
+            tr.cause(ahead(replace(SLEEP, seen=seen(100, 0.1)), 5.2))
+
+    def test_the_first_look_of_a_slower_clock(self):
+        first = Tick(1, START + 0.1, 0.1, 0, None, True)
+        before = tr.no_look(1, BOOT, START)
+        tr.follows(before, tr.Seen(1, BOOT, START - 1.1, 1), [first])
+        with self.assertRaisesRegex(tr.NoRetry, "backwards"):
+            tr.follows(before, tr.Seen(1, BOOT, START - 5.1, 1), [first])
+
+    def test_an_end_after_the_last_tick(self):
+        """The watcher did not see it any more; the tick may be five seconds fast."""
+        for went_down, fine in ((END - 4.5, True), (END - 5.5, False)):
+            events = (*POWER.events[:3], replace(POWER.events[3], went_down=went_down))
+            evidence = replace(POWER, seen=seen(99), events=events)
+            with self.subTest(went_down=went_down):
+                if fine:
+                    tr.cause(evidence)
+                else:
+                    with self.assertRaisesRegex(tr.NoRetry, "another time"):
+                        tr.cause(evidence)
+
+    def test_windows_has_one_clock(self):
+        """Its last look and its end are compared to the second, as before."""
+        for went_down, fine in ((END + 2.1, True), (END + 1.9, False)):
+            events = (*POWER.events[:3], replace(POWER.events[3], went_down=went_down))
+            with self.subTest(went_down=went_down):
+                if fine:
+                    tr.cause(replace(POWER, events=events))
+                else:
+                    with self.assertRaisesRegex(tr.NoRetry, "another time"):
+                        tr.cause(replace(POWER, events=events))
+
+
 class CauseTest(unittest.TestCase):
     def test_the_four_that_may_run_again(self):
         for evidence, expected in (

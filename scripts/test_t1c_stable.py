@@ -139,6 +139,7 @@ def go(run: ts.Run) -> dict:
     with mock.patch.object(rounds, "state", the_rounds):
         said = ts.perform(run, one)
     time_ = one.started + 1_000
+    limits.start(run.root, limits.Start(one.number, one.digest, 0, 9, 5, "c", {}))
     limits.end(run.root, limits.End(one.number, one.digest, time_, 1_000, 0))
     return said
 

@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from lisjong_arena.miai_teacher.sandbox import own_scope, teacher_units
@@ -127,6 +128,7 @@ class Step:
     seconds: float
     owner: str | None
     process: subprocess.Popen | None = None
+    cut: bool = False  # it was still running when `end` came
     _files: list = field(default_factory=list)
 
     @property
@@ -163,6 +165,7 @@ class Step:
 
     def end(self) -> bool:
         """Stop what still runs. True if nothing of it is left."""
+        self.cut = self.running()
         for argv in (("stop", self.scope), ("kill", "--signal=SIGKILL", self.scope)):
             if self.gone():
                 break
@@ -204,10 +207,16 @@ def _wall_and_boot() -> tuple[float, float]:
     return _wall(), time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
+def _since(wall: float, boot: float) -> float:
+    """The larger one counts: under WSL each of the clocks was seen to lose seconds."""
+    now, now_boot = _wall_and_boot()
+    return max(now - wall, now_boot - boot)
+
+
 class Watch:
     """The looks at one attempt. The first reason to stop is the only one."""
 
-    def __init__(self, config: tc.Config, one: store.Attempt, seconds: float) -> None:
+    def __init__(self, config, one: store.Attempt, seconds: float, boot: float) -> None:
         self.config, self.one, self.seconds = config, one, seconds
         self.folder = one.folder(config.paths["root"])
         self.ticks = store.Ticks(self.folder)
@@ -216,22 +225,38 @@ class Watch:
         self.reason: str | None = None
         self.jump: tuple[float, float] | None = None
         self.ticked = float("-inf")
+        self.told: list[store.Tick] = []
         self.known = False  # to the watcher; it may need a look or two
+        self.seen = retry.no_look(one.number, boot, one.started)
 
     def elapsed(self) -> float:
-        wall, boot = _wall_and_boot()
-        return max(wall - self.one.started, boot - self.began_boot)
+        return _since(self.one.started, self.began_boot)
 
     def look(self) -> None:
         """At the clock. A sleep of the computer shows here first."""
         now = _wall()
         if now - self.last > retry.TOGETHER:
             self.reason, self.jump = retry.CLOCK_JUMP, (self.last, now)
-        elif now < self.last - retry.SECOND:
+        elif now < self.last - retry.CLOCKS:  # less is Ubuntu setting it right
             self.reason = "the clock went backwards"
         elif self.elapsed() >= self.seconds:
             self.reason = "the time is over"
         self.last = now
+
+    def answered(self, now: float) -> bool:
+        """The watcher goes on, and it read what was told in this attempt.
+
+        The same rule as for a retry, so that no attempt goes on that could not have one.
+        """
+        seen = _watcher(self.config, self.one.number, now)
+        if seen is None or not seen.sequence:
+            return False
+        try:
+            retry.follows(self.seen, seen, self.told)
+        except retry.NoRetry:
+            return False
+        self.seen = seen
+        return True
 
     def _counted(self) -> tuple[int, str | None]:
         """How many results have a receipt, and the digest of the newest."""
@@ -249,7 +274,7 @@ class Watch:
         if stored(self.config) > limits.STORED_BYTES - SPARE_BYTES:
             self.reason = NO_SPACE
             return
-        if self.known and _watcher(self.config, self.one.number, now) is None:
+        if self.known and not self.answered(now):
             self.reason = "the watcher on Windows is silent"
             return
         counted, last = self._counted()
@@ -258,11 +283,12 @@ class Watch:
             return
         tick = self.ticks.add(
             time=now,
-            elapsed=now - self.one.started,
+            elapsed=max(now - self.one.started, 0.0),
             counted=counted,
             last=last,
             healthy=True,
         )
+        self.told.append(tick)
         self.ticked = time.monotonic()
         beat = {"attempt": self.one.number, "sequence": tick.sequence, "time": now}
         tc.add_line(tc.beats(self.config.paths["watch"], self.one.number), beat)
@@ -281,8 +307,7 @@ class Watch:
         """It has to know the attempt before any process of it runs."""
         limit = time.monotonic() + SEEN_WITHIN
         while self.check():
-            seen = _watcher(self.config, self.one.number, _wall())
-            if seen is not None and seen.sequence:
+            if self.answered(_wall()):
                 self.known = True
                 return
             if time.monotonic() > limit:
@@ -300,24 +325,41 @@ def _windows_boot(config: tc.Config, number: int) -> float:
     raise LaunchStop("the watcher on Windows is not awake")
 
 
-def _reason_after(config: tc.Config, one: store.Attempt, code) -> str | None:
-    """A segment that ended by itself: is it really over?"""
+def _reason_after(config: tc.Config, one: store.Attempt, step: Step) -> str | None:
+    """A segment that ended by itself: is it really over?
+
+    Also asked after another reason to stop: a failure must not hide behind a sleep. Only
+    an end by the signal that the launcher itself has just sent says nothing.
+    """
+    code = None if step.process is None else step.process.poll()
+    if code is None or (step.cut and code in (-signal.SIGTERM, -signal.SIGKILL)):
+        return None
     if code != 0:
         return f"the segment failed with exit code {code}"
-    if limits._confirmed_by(config.paths["root"], one.segment) != one:
-        return "the segment ended without a confirmation"
-    return None
+    try:
+        if limits._confirmed_by(config.paths["root"], one.segment) == one:
+            return None
+    except store.Broken:
+        pass
+    return "the segment ended without a confirmation"
 
 
 def attempt(config: tc.Config, path: Path, found: dict, owner, *, prepared) -> None:
     """One segment, from its record to the last word. Raises after any stop."""
     root, segment = config.paths["root"], found["segment"]
-    size, now = stored(config), _wall()
+    size, number = stored(config), len(store.journal(root)) + 1
+    boot = _windows_boot(config, number)
+    # Here the checks end and the attempt begins: every second counts once.
+    before, started = prepared(), _wall()
     allowed = limits.may_start(
-        root, segment, judgement=config.judgement, now=now, stored=size
+        root,
+        segment,
+        judgement=config.judgement,
+        prepared=before,
+        now=started,
+        stored=size,
     )
-    boot = _windows_boot(config, len(store.journal(root)) + 1)
-    seconds = allowed - prepared() - CLOSING
+    seconds = allowed - CLOSING
     if seconds <= 0:
         raise LaunchStop("the time is over")
     one = store.begin(
@@ -327,7 +369,7 @@ def attempt(config: tc.Config, path: Path, found: dict, owner, *, prepared) -> N
         plan=found["plan"],
         used_seconds=limits.within(root).total,
         stored_bytes=size,
-        started=_wall(),
+        started=started,
         boot=BOOT_ID.read_text().strip(),
     )
     limits.start(
@@ -335,7 +377,7 @@ def attempt(config: tc.Config, path: Path, found: dict, owner, *, prepared) -> N
         limits.Start(
             one.number,
             one.digest,
-            prepared(),
+            before,
             allowed,
             boot,
             config.digest,
@@ -349,7 +391,7 @@ def attempt(config: tc.Config, path: Path, found: dict, owner, *, prepared) -> N
         if not sl.on_mains():
             reasons.append(retry.NO_MAINS)
         else:
-            watch = Watch(config, one, seconds)
+            watch = Watch(config, one, seconds, boot)
             watch.wait_for_the_watcher()
             if watch.reason is None:
                 before_a_step = False
@@ -360,8 +402,6 @@ def attempt(config: tc.Config, path: Path, found: dict, owner, *, prepared) -> N
                     watch.look()
             if watch.reason is not None:
                 reasons.append(watch.reason)
-            elif reason := _reason_after(config, one, step.process.poll()):
-                reasons.append(reason)
     except BaseException as error:
         for number in sl.SIGNALS:
             signal.signal(number, signal.SIG_IGN)  # nothing cuts the recovery short
@@ -375,7 +415,10 @@ def attempt(config: tc.Config, path: Path, found: dict, owner, *, prepared) -> N
 
 def _close(config, one, step, watch, reasons, before_a_step) -> None:
     """Stop everything, look for the last time, and write the last word."""
-    if not step.end() or tb.left_behind(10.0):
+    gone = step.end()
+    if reason := _reason_after(config, one, step):
+        reasons.append(reason)
+    if not gone or tb.left_behind(10.0):
         reasons.append("a process may still be running")
     if watch is not None:
         watch.ticks.close()
@@ -405,28 +448,25 @@ def launch(config: tc.Config, path: Path, owner, *, again: bool) -> dict:
     """Segment after segment, until the part is over or a plan has to be sealed."""
     root = config.paths["root"]
     while True:
-        began = time.clock_gettime(time.CLOCK_BOOTTIME)
+        prepared = partial(_since, *_wall_and_boot())
         checks = preflight(config)
         if not all(checks.values()):
             raise LaunchStop(", ".join(n for n, ok in checks.items() if not ok))
         limits.within(root)  # before anything is read for long
         found = ask_next(config, path, owner)
         if found["segment"] is None:
-            return outcome(config, found["seal"])
+            return outcome(config, found["seal"], prepared())
         attempts = store.journal(root)
         if any(a.segment == found["segment"] for a in attempts):
             if not again or store.retries(attempts) >= retry.RETRIES:
                 raise LaunchStop("a retry was not asked for, or none is left")
-
-        def prepared(since=began) -> float:
-            return time.clock_gettime(time.CLOCK_BOOTTIME) - since
 
         attempt(config, path, found, owner, prepared=prepared)
         done = limits.within(root)
         print(json.dumps({"segment": found["segment"], "used": done.total}), flush=True)
 
 
-def outcome(config: tc.Config, seal: int | None) -> dict:
+def outcome(config: tc.Config, seal: int | None, prepared: float) -> dict:
     """The end of a part. K is shown only with the answer whether it can be played."""
     used = limits.within(config.paths["root"])
     said = {"part": config.part, "used_seconds": dict(used.seconds), "seal": seal}
@@ -438,6 +478,7 @@ def outcome(config: tc.Config, seal: int | None) -> dict:
             config.paths["root"],
             "main-1",
             judgement=config.judgement,
+            prepared=prepared,
             now=_wall(),
             stored=stored(config),
         )

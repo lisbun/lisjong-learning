@@ -7,6 +7,7 @@ clocks of the launcher are shortened; one of them is made to jump.
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from scripts.test_t1c_config import written
 
 BOOT = 5.0  # of Windows, says the stand-in watcher
 CHAIN = ("measure", "repeat-m0")  # neither needs an estimate
+KW = {"used_seconds": 0, "stored_bytes": 0, "started": 0, "boot": "synthetic"}
 STEP = """
 import json, sys, time
 from pathlib import Path
@@ -72,7 +74,7 @@ tl.no_upgrade_soon = sl.on_mains = lambda *_: True
 tl.TICK, tl.LOOK = 0.3, 0.05
 sys.exit(tl.main(["run", sys.argv[1], "--first"]))
 """
-ARGV = tl.Step.argv
+ARGV, tl_tick = tl.Step.argv, tl.TICK
 
 
 class Watcher(threading.Thread):
@@ -82,6 +84,7 @@ class Watcher(threading.Thread):
         super().__init__(daemon=True)
         self.watch, self.stop = watch, threading.Event()
         self.blind = False  # it runs, but does not see a new attempt
+        self.stuck: int | None = None  # it reads no tick after this one
         self.look()
         self.start()
 
@@ -89,6 +92,8 @@ class Watcher(threading.Thread):
         numbers = [int(p.name[6:12]) for p in self.watch.glob("beats-*")]
         attempt = 0 if self.blind else max(numbers, default=0)
         beat = tc.last_line(tc.beats(self.watch, attempt)) or {"sequence": 0}
+        if self.stuck is not None:
+            beat["sequence"] = min(beat["sequence"], self.stuck)
         line = {"attempt": attempt, "windows_boot": BOOT, "time": time.time()}
         tc.add_line(
             tc.seen_path(self.watch, attempt), {**line, "sequence": beat["sequence"]}
@@ -200,6 +205,7 @@ class LaunchTest(unittest.TestCase):
     def test_a_segment_that_fails(self):
         for body, reason in (
             ("sys.exit(3)", "exit code 3"),
+            ("import os; os.kill(os.getpid(), 9)", "exit code -9"),
             ('store.save(folder, "a", b"1", same)', "without a confirmation"),
         ):
             with self.subTest(reason=reason):
@@ -260,12 +266,19 @@ class LaunchTest(unittest.TestCase):
         thread.join()
         before, after = ended.jump
         self.assertAlmostEqual(after - before, 600, delta=5)
+        found = self.slept(ended)
+        self.assertEqual(retry.cause(found), retry.Cause.SLEEP)
+        self.assertGreater(retry.used_seconds(found), 600)
+
+    def slept(self, ended: limits.End) -> retry.Evidence:
+        """What Windows would have written about the sleep behind the jump."""
+        before, after = ended.jump
         one = store.journal(self.root)[0]
         start = limits.read_start(self.root, one)
         lines = tc.seen_path(self.top / "watch", 1).read_text().splitlines()
         seen = [retry.Seen(**json.loads(line)) for line in lines]
         power = "Microsoft-Windows-Kernel-Power"
-        found = retry.Evidence(
+        return retry.Evidence(
             attempt=1,
             started=one.started,
             ubuntu_boot=(one.boot, one.boot),
@@ -280,8 +293,195 @@ class LaunchTest(unittest.TestCase):
             ],
             left_running=0,
         )
-        self.assertEqual(retry.cause(found), retry.Cause.SLEEP)
-        self.assertGreater(retry.used_seconds(found), 600)
+
+    def test_a_failure_does_not_hide_behind_a_sleep(self):
+        """The step is over before the launcher finds the jump."""
+        real = tl.Watch.look
+
+        def look(watch):
+            if (self.root / "over").exists():
+                time.sleep(1.0)  # it ends
+                self.jumps = 600.0
+            real(watch)
+
+        confirmed = 'store.save(folder, "a", b"1", same)\n'
+        confirmed += 'store.confirm(root, one, same, ["a"])\n'
+        for body, reasons in (
+            ("sys.exit(1)", ("the segment failed with exit code 1",)),
+            ("", ("the segment ended without a confirmation",)),
+            (confirmed, ()),
+        ):
+            self.bodies["measure"] = body + '\n(root / "over").touch()'
+            if body.startswith("sys"):
+                self.bodies["measure"] = '(root / "over").touch()\n' + body
+            self.jumps = 0.0
+            self.fresh()
+            with (
+                self.subTest(reasons=reasons),
+                mock.patch.object(tl.Watch, "look", look),
+            ):
+                with self.assertRaisesRegex(tl.LaunchStop, retry.CLOCK_JUMP):
+                    self.launch()
+                ended = limits.read_end(self.root, store.journal(self.root)[0])
+                self.assertEqual(ended.reasons, (retry.CLOCK_JUMP, *reasons))
+                if reasons:
+                    with self.assertRaisesRegex(retry.NoRetry, "exactly one reason"):
+                        retry.cause(self.slept(ended))
+                else:
+                    found = retry.cause(self.slept(ended))
+                    self.assertEqual(found, retry.Cause.SLEEP)
+
+    def fresh(self) -> None:
+        """The same stage from its first attempt."""
+        self.watcher.stop.set()
+        self.watcher.join()
+        for name in ("root", "watch", "logs"):
+            shutil.rmtree(self.top / name)
+        (self.top / "watch").mkdir()
+        self.watcher = Watcher(self.top / "watch")
+        self.addCleanup(self.watcher.join)
+        self.addCleanup(self.watcher.stop.set)
+        tl._folders(self.config, True)
+
+    def test_which_end_says_something(self):
+        [one] = [store.begin(self.root, "measure", inputs="i", plan="p", **KW)]
+        for cut, code, says in (
+            (True, -signal.SIGTERM, None),
+            (True, -signal.SIGKILL, None),
+            (True, None, None),
+            (True, 1, "exit code 1"),  # it failed before the signal came
+            (True, 0, "without a confirmation"),
+            (False, -signal.SIGTERM, "exit code -15"),  # not our signal
+            (False, -signal.SIGKILL, "exit code -9"),
+        ):
+            step = mock.Mock(cut=cut)
+            step.process.poll.return_value = code
+            found = tl._reason_after(self.config, one, step)
+            with self.subTest(cut=cut, code=code):
+                self.assertRegex(found, says) if says else self.assertIsNone(found)
+        self.assertIsNone(tl._reason_after(self.config, one, mock.Mock(process=None)))
+        step.process.poll.return_value = 0
+        broken = mock.Mock(side_effect=store.Broken)
+        with mock.patch.object(limits, "_confirmed_by", broken):
+            found = tl._reason_after(self.config, one, step)
+        self.assertRegex(found, "without a confirmation")
+
+    def test_the_checks_are_counted_once(self):
+        """What was asked is what is recorded, and the attempt begins where it ends."""
+        asked = []
+        real = limits.may_start
+
+        def may_start(*args, **given):
+            asked.append(given)
+            time.sleep(0.3)  # belongs to the attempt
+            return real(*args, **given)
+
+        with mock.patch.object(limits, "may_start", may_start):
+            self.launch()
+        for one, given in zip(store.journal(self.root), asked, strict=True):
+            start = limits.read_start(self.root, one)
+            self.assertEqual(start.prepared_seconds, given["prepared"])
+            self.assertEqual(one.started, given["now"])
+            self.assertGreater(given["prepared"], 0)
+
+    def test_the_slower_clock_does_not_hide_time(self):
+        for now, expected in (((130.0, 57.0), 30.0), ((99.0, 57.0), 7.0)):
+            with (
+                self.subTest(now=now),
+                mock.patch.object(tl, "_wall_and_boot", lambda now=now: now),
+            ):
+                self.assertEqual(tl._since(100.0, 50.0), expected)
+
+    def test_an_answer_to_this_attempt(self):
+        """Not an old line, not another start of Windows, no tick that was not told."""
+        (self.top / "watch").rename(self.top / "elsewhere")  # of the other watcher
+        (self.top / "watch").mkdir()
+        now = time.time()
+        given = {**KW, "started": now - 30}
+        one = store.begin(self.root, "measure", inputs="i", plan="p", **given)
+        watch = tl.Watch(self.config, one, 1_000.0, BOOT)
+        self.addCleanup(watch.ticks.close)
+        for age in (29, 19, 9):
+            more = {"elapsed": 30.0 - age, "counted": 0, "last": None}
+            watch.told.append(watch.ticks.add(time=now - age, healthy=True, **more))
+        good = {"attempt": 1, "windows_boot": BOOT, "time": now, "sequence": 2}
+        path = tc.seen_path(self.top / "watch", 1)
+        for change, fine in (
+            ({}, True),
+            ({"sequence": 3}, True),
+            ({"sequence": 1, "time": now - 12}, True),  # one tick late
+            ({"sequence": 1}, True),
+            ({"sequence": 0}, False),
+            ({"sequence": 0, "time": now - 8}, False),
+            ({"sequence": 4}, False),
+            ({"sequence": 999, "windows_boot": 77.0, "time": now - 31}, False),
+            ({"windows_boot": 77.0}, False),
+            ({"time": now - 29.9}, False),  # before the second tick was told
+            ({"attempt": 2}, False),
+        ):
+            path.unlink(missing_ok=True)
+            tc.add_line(path, {**good, **change})
+            watch.seen = retry.no_look(1, BOOT, one.started)
+            with self.subTest(change=change):
+                self.assertIs(watch.answered(now), fine)
+        path.unlink()  # one look after the other
+        watch.seen = retry.no_look(1, BOOT, one.started)
+        for line, fine in (({}, True), ({"time": now - 5}, False), ({}, True)):
+            tc.add_line(path, {**good, **line})
+            with self.subTest(line=line):
+                self.assertIs(watch.answered(now), fine)
+        for line in ({"time": now - 5}, {"time": now + 1, "sequence": 1}):
+            watch.seen = retry.Seen(**good)
+            path.unlink()
+            tc.add_line(path, {**good, **line})
+            with self.subTest(backwards=line):
+                self.assertFalse(watch.answered(now))
+
+    def test_the_first_moments(self):
+        """Nothing is known before a tick was read, even if none is missing yet."""
+        given = {**KW, "started": time.time() + 1.0}  # and then the clock was set back
+        one = store.begin(self.root, "measure", inputs="i", plan="p", **given)
+        watch = tl.Watch(self.config, one, 1_000.0, BOOT)
+        self.addCleanup(watch.ticks.close)
+        self.watcher.stop.set()
+        self.watcher.join()
+        watch.tick()
+        self.assertEqual([tick.elapsed for tick in watch.told], [0.0])
+        now = time.time()
+        line = {"attempt": 1, "windows_boot": BOOT, "time": now, "sequence": 0}
+        path = tc.seen_path(self.top / "watch", 1)
+        path.unlink(missing_ok=True)
+        for sequence in (0, 1):
+            tc.add_line(path, {**line, "sequence": sequence})
+            self.assertIs(watch.answered(now), sequence == 1)
+
+    def test_a_watcher_that_reads_nothing_new(self):
+        self.bodies["measure"] = FOREVER
+        self.watcher.stuck = 2
+        with mock.patch.object(retry, "LAG", 1.5):
+            self.stopped("silent")
+        self.assertTrue((self.root / "child").exists())
+
+    def test_a_clock_that_is_set_right(self):
+        """Seen on the real computer, without any sleep: 1.2 seconds back.
+
+        A little more here, for the time between two looks.
+        """
+        real = tl.Watch.look
+
+        def look(watch):
+            if store.ticks(watch.folder):
+                self.jumps = -1.8
+            real(watch)
+
+        with (  # it is less than from one tick to the next, as in the real stage
+            mock.patch.object(tl, "TICK", 2.0),
+            mock.patch.object(tl.Watch, "look", look),
+        ):
+            self.assertEqual(self.launch()["status"], "the part is over")
+        self.assertGreater(tl_tick, retry.CLOCKS)
+        for one in store.journal(self.root):
+            self.assertEqual(limits.read_end(self.root, one).reasons, ())
 
     def test_a_clock_that_goes_back(self):
         self.bodies["measure"] = FOREVER
@@ -294,7 +494,7 @@ class LaunchTest(unittest.TestCase):
 
         with (
             mock.patch.object(tl.Watch, "look", look),
-            self.assertRaisesRegex(tl.LaunchStop, "backwards"),
+            self.assertRaisesRegex(tl.LaunchStop, "the clock went backwards"),
         ):
             self.launch()
 
@@ -349,6 +549,7 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(store.journal(self.root), ())
         self.mains = [True, False]  # pulled out between the check and the step
         ended = self.stopped(retry.NO_MAINS)
+        self.assertGreater(ended.elapsed, 0)
         self.assertTrue(ended.before_a_step)
         self.assertEqual(self.started(), [])
         one = store.journal(self.root)[0]
@@ -473,15 +674,15 @@ class LaunchTest(unittest.TestCase):
         self.assertEqual(store.journal(self.root), ())
 
     def test_k_is_told_with_the_answer_whether_it_fits(self):
-        def refuse(_root, segment, **_):
-            self.assertEqual(segment, "main-1")
+        def refuse(_root, segment, **given):
+            self.assertEqual((segment, given["prepared"]), ("main-1", 7.0))
             raise limits.LimitStop("no")
 
         with mock.patch.object(limits, "may_start", refuse):
-            said = tl.outcome(self.config, 252)
+            said = tl.outcome(self.config, 252, 7.0)
         self.assertEqual((said["seal"], said["fits"]), (252, False))
         with mock.patch.object(limits, "may_start", lambda *_, **__: 1.0):
-            self.assertTrue(tl.outcome(self.config, 252)["fits"])
+            self.assertTrue(tl.outcome(self.config, 252, 7.0)["fits"])
 
     def test_the_end_of_a_part_asks_the_whole_history(self):
         def refuse(_root):
@@ -491,7 +692,7 @@ class LaunchTest(unittest.TestCase):
             mock.patch.object(limits, "within", refuse),
             self.assertRaises(limits.LimitStop),
         ):
-            tl.outcome(self.config, None)
+            tl.outcome(self.config, None, 7.0)
 
     def test_the_root_is_made_once(self):
         with self.assertRaisesRegex(tl.LaunchStop, "--first"):
