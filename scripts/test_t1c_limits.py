@@ -59,6 +59,20 @@ class Stage:
         tl.end(self.root, record)
         return record
 
+    def failed(self, segment: str, took: float) -> None:
+        """Stopped from outside, and judged."""
+        one = self.begin(segment)
+        self.end(one, took, reasons=("clock jump",))
+        tl.judge(self.root, tl.Judged(one.number, one.digest, "sleep", took))
+
+    def cut_off(self, segment: str, took: float) -> None:
+        """Confirmed, but the power went before the last word of the launcher."""
+        one = self.begin(segment)
+        self.results(one, times={})
+        cause = "power loss or restart"
+        tl.judge(self.root, tl.Judged(one.number, one.digest, cause, took))
+        self.now += took
+
     def done(self, segment: str, took: float, seconds, counts, **documents) -> None:
         one = self.begin(segment)
         times = {"counts": counts, "seconds": seconds}
@@ -465,15 +479,12 @@ class StartTest(Case):
     def test_the_time_that_a_segment_gets(self):
         stage = self.stage
         self.assertEqual(stage.may("measure"), 8 * HOUR)
-        one = stage.begin("measure")
-        stage.end(one, 15 * HOUR, reasons=("clock jump",))
-        tl.judge(stage.root, tl.Judged(1, one.digest, "sleep", 15 * HOUR))
+        stage.failed("measure", 8 * HOUR)
+        stage.failed("measure", 7 * HOUR)
         self.assertEqual(stage.may("measure"), 5 * HOUR)
         # The games against Stable have their own time.
         self.assertEqual(stage.may("measure-stable"), 8 * HOUR)
-        one = stage.begin("measure")
-        stage.end(one, 5 * HOUR, reasons=("clock jump",))
-        tl.judge(stage.root, tl.Judged(2, one.digest, "sleep", 5 * HOUR))
+        stage.failed("measure", 5 * HOUR)
         with self.assertRaisesRegex(tl.LimitStop, "time is over"):
             stage.may("measure")
         self.assertEqual(stage.may("measure-stable"), 8 * HOUR)
@@ -487,10 +498,10 @@ class StartTest(Case):
             (16.8 * HOUR, 4_400.0, False),
         ):
             stage = self.new()
-            if used:
-                one = stage.begin("measure-stable")
-                stage.end(one, used, reasons=("clock jump",))
-                tl.judge(stage.root, tl.Judged(1, one.digest, "sleep", used))
+            while used:
+                took = min(used, 8 * HOUR)
+                stage.failed("measure-stable", took)
+                used -= took
             stage.games("measure-stable", 4, slowest=slowest, games=100.0, fixed=1.0)
             with self.subTest(used=used, slowest=slowest):
                 if fits_in:
@@ -504,17 +515,109 @@ class StartTest(Case):
         stage.measured()
         began = stage.now = stage.now + 30 * 86_400  # before it, no day counts
         self.assertEqual(stage.may("round-1-front"), 8 * HOUR)
-        one = stage.begin("round-1-front")
-        stage.end(one, 5.0, reasons=("clock jump",))
-        judged = tl.Judged(one.number, one.digest, "sleep", 5.0)
-        tl.judge(stage.root, judged)
+        stage.failed("round-1-front", 5.0)
         stage.now += 86_400  # a retry does not give the days back
         stage.front(1, 9_000.0)
         end = began + tl.DAYS
-        self.assertEqual(stage.may("round-1-back", now=end - 100.0), 100.0)
-        for now, reason in ((end, "time is over"), (began - 1.0, "backwards")):
+        need = 1.2 * sum(stage.left("round-1-back"))
+        self.assertLess(need + 1, 8 * HOUR)
+        found = stage.may("round-1-back", now=end - need - 1)
+        self.assertAlmostEqual(found, need + 1, places=5)
+        for now, reason in (
+            (end - need + 1, "before the last day"),
+            (end, "before the last day"),
+            (began - 1.0, "backwards"),
+        ):
             with self.subTest(now=now), self.assertRaisesRegex(tl.LimitStop, reason):
                 stage.may("round-1-back", now=now)
+        # What is measured has no estimate, but it still ends with the last day.
+        self.assertEqual(stage.may("measure-stable", now=end - 100.0), 100.0)
+        with self.assertRaisesRegex(tl.LimitStop, "time is over"):
+            stage.may("measure-stable", now=end)
+
+    def test_the_whole_comparison_has_to_fit_into_the_days(self):
+        """Asked before K seeds are reserved: one segment that fits is not enough."""
+        stage = self.stage
+        stage.measured()
+        stage.front(1, 9_000.0)
+        [began] = [
+            a.started for a in store.journal(stage.root) if a.segment == tl.FIRST_ROUND
+        ]
+        stage.games("measure-stable", 4)
+        stage.games("screening", 20)
+        stage.verdict("screening-verdict", 9.0, 200)
+        left = stage.left("main-1")
+        self.assertAlmostEqual(sum(left), 25_390.0)
+        end = began + tl.DAYS
+        for rest, fits_in in (
+            (60.0, False),
+            (1.2 * left[0] + 1, False),
+            (sum(left) + 1, False),
+            (1.2 * sum(left) - 1, False),
+            (1.2 * sum(left) + 1, True),
+            (9 * HOUR, True),
+        ):
+            with self.subTest(rest=rest):
+                if fits_in:
+                    self.assertAlmostEqual(
+                        stage.may("main-1", now=end - rest), min(rest, 8 * HOUR)
+                    )
+                else:
+                    with self.assertRaisesRegex(tl.LimitStop, "before the last day"):
+                        stage.may("main-1", now=end - rest)
+
+    def test_a_limit_that_was_passed_ends_the_stage(self):
+        """Also when the segment was confirmed, and also for the other part."""
+        stage = self.stage
+        stage.cut_off("measure", 8 * HOUR)
+        self.assertEqual(stage.may("repeat-m0"), 8 * HOUR)
+        for action in ("cut_off", "failed"):
+            stage = self.new()
+            getattr(stage, action)("measure", 8 * HOUR + 1)
+            for segment in ("repeat-m0", "measure", "measure-stable"):
+                with (
+                    self.subTest(action=action, segment=segment),
+                    self.assertRaisesRegex(tl.LimitStop, "longer than a segment"),
+                ):
+                    stage.may(segment)
+        for over in (0.0, 1.0):
+            stage = self.new()
+            stage.cut_off("measure", 8 * HOUR)
+            stage.cut_off("repeat-m0", 8 * HOUR)
+            stage.cut_off("round-1-front", 4 * HOUR + over)
+            with self.subTest(over=over):
+                if over:
+                    with self.assertRaisesRegex(tl.LimitStop, "asking took longer"):
+                        stage.may("measure-stable")
+                else:
+                    self.assertEqual(stage.may("measure-stable"), 8 * HOUR)
+        stage = self.new()
+        for _ in range(3):
+            stage.failed("measure-stable", 8 * HOUR)
+        tl.within(stage.root)
+        stage.failed("measure-stable", 1.0)
+        with self.assertRaisesRegex(tl.LimitStop, "stable took longer"):
+            tl.within(stage.root)
+
+    def test_the_last_segment_has_to_keep_the_limits_too(self):
+        """Nothing starts after it, so the history is asked on its own."""
+        for late, stored, reason in (
+            (0.0, 0, None),
+            (1.0, 0, "after the last day"),
+            (0.0, tl.STORED_BYTES + 1, "too much was stored"),
+        ):
+            stage = self.new()
+            stage.failed("round-1-front", 10.0)
+            stage.now += tl.DAYS - 30.0
+            one = stage.begin("main-verdict")
+            stage.results(one, times={})
+            stage.end(one, 20.0 + late, stored_bytes=stored)
+            with self.subTest(late=late, stored=stored):
+                if reason is None:
+                    self.assertEqual(tl.within(stage.root).total, 30.0)
+                else:
+                    with self.assertRaisesRegex(tl.LimitStop, reason):
+                        tl.within(stage.root)
 
     def test_the_space(self):
         self.stage.may("measure", stored=tl.STORED_BYTES - 1)

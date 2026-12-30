@@ -10,7 +10,7 @@ The estimate is made again each time, from the confirmed records alone.
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -196,19 +196,48 @@ class Used:
     seconds: Mapping[str, float]  # of each part
     total: float  # `used_seconds` of the next attempt
     stored_bytes: int
+    attempts: tuple[tuple[store.Attempt, float], ...]  # and what each one took
 
 
 def used(root: Path) -> Used:
     """Every attempt, also the ones that failed. Each record is checked on the way."""
-    seconds, total, stored = {ASKING: 0.0, STABLE: 0.0}, 0.0, 0
+    seconds, total, stored, attempts = {ASKING: 0.0, STABLE: 0.0}, 0.0, 0, []
     for one in store.journal(root):
         if one.used_seconds != total or one.stored_bytes < stored:
             raise store.Broken("an attempt began with other amounts")
         took, ended = spent(root, one), read_end(root, one)
         seconds[part(one.segment)] += took
         total += took
+        attempts.append((one, took))
         stored = max(one.stored_bytes, ended.stored_bytes if ended else 0)
-    return Used(seconds, total, stored)
+    return Used(seconds, total, stored, tuple(attempts))
+
+
+def _last_day(attempts: Iterable[store.Attempt]) -> float | None:
+    """Two weeks from the first attempt of the first round. A retry moves nothing."""
+    began = [one.started for one in attempts if one.segment == FIRST_ROUND]
+    return began[0] + DAYS if began else None
+
+
+def within(root: Path) -> Used:
+    """What was used, if no limit was ever passed. A known cause does not excuse it.
+
+    A segment can be confirmed and still have taken too long: the power went before the
+    last word of the launcher. Also asked after the last segment, before its result.
+    """
+    found = used(root)
+    end = _last_day(one for one, _ in found.attempts)
+    for one, took in found.attempts:
+        if took > plan.SEGMENT_SECONDS:
+            raise LimitStop(f"attempt {one.number} took longer than a segment may")
+        if end is not None and one.started + took > end:
+            raise LimitStop(f"attempt {one.number} ended after the last day")
+    for name, limit in LIMITS.items():
+        if found.seconds[name] > limit:
+            raise LimitStop(f"{name} took longer than it may")
+    if found.stored_bytes > STORED_BYTES:
+        raise LimitStop("too much was stored")
+    return found
 
 
 # -- what is left ----------------------------------------------------------------------
@@ -379,9 +408,10 @@ def may_start(
 ) -> float:
     """The seconds that the segment may take at most. `LimitStop` if it may not start.
 
-    Also asked before the seeds of the main comparison are reserved, for `main-1`.
+    Also asked before the seeds of the main comparison are reserved, for `main-1`. The
+    whole rest of the part has to fit, into its own time and into the two weeks.
     """
-    before, mine = used(root), part(segment)
+    before, mine = within(root), part(segment)
     if _confirmed(root, segment):
         raise LimitStop("the segment is over")
     if type(stored) is not int or not before.stored_bytes <= stored < STORED_BYTES:
@@ -390,12 +420,13 @@ def may_start(
     estimate = left(root, segment, judgement)
     if estimate is not None and not plan.may_start(seconds, estimate, limit):
         raise LimitStop("the rest does not fit into the time")
-    began = [a.started for a in store.journal(root) if a.segment == FIRST_ROUND]
     allowed = [plan.SEGMENT_SECONDS, limit - seconds]
-    if began:
-        if now < began[0]:
+    if (end := _last_day(one for one, _ in before.attempts)) is not None:
+        if now < end - DAYS:
             raise LimitStop("the clock went backwards")
-        allowed.append(began[0] + DAYS - now)
+        if estimate is not None and plan.SPARE * Fraction(sum(estimate)) > end - now:
+            raise LimitStop("the rest does not end before the last day")
+        allowed.append(end - now)
     if min(allowed) <= 0:
         raise LimitStop("the time is over")
     return min(allowed)
