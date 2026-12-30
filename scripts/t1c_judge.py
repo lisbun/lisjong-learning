@@ -81,9 +81,10 @@ def judge(config: tc.Config) -> limits.Judged:
         stored=sum(sl.output_bytes(p) for p in config.stored if p.exists()),
         now=time.time(),
     )
-    record = limits.Judged(
-        one.number, one.digest, cause.value, retry.used_seconds(found)
-    )
+    seconds = retry.used_seconds(found)
+    if ended := limits.read_end(root, one):
+        seconds = max(seconds, limits._took(one, ended))  # by its other clock
+    record = limits.Judged(one.number, one.digest, cause.value, seconds)
     limits.judge(root, record)
     return record
 

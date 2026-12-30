@@ -95,6 +95,20 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(tj.judge(self.config).cause, "sleep")
         self.assertEqual(limits.within(self.root).total, 703 + 7)
 
+    def test_the_launcher_reads_its_clock_twice(self):
+        """`elapsed` comes a moment after `time`: the longer one is what was used."""
+        for later in (0.000001, 0.001, 2.0):
+            with self.subTest(later=later):
+                self.setUp()
+                self.attempt(
+                    lambda one, later=later: replace(
+                        self.slept(one), elapsed=603.0 + 100 + later
+                    ),
+                    SLEPT,
+                )
+                self.assertEqual(tj.judge(self.config).used_seconds, 703.0 + later)
+                self.assertEqual(limits.within(self.root).total, 703.0 + later + 7)
+
     def test_a_power_cut(self):
         self.attempt(None, CUT)
         self.boot.write_text("ubuntu-2\n")
