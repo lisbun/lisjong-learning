@@ -22,6 +22,7 @@
 | `scripts/t1c_config.py` | 1つの設定ファイルと、起動役・見張りが交換するファイルの読み書き。標準ライブラリだけ |
 | `scripts/t1c_step.py` | 1区間を行うprocess。版・台帳・確定記録を確かめ、次の区間を答える、行う、最後に結果を出す |
 | `scripts/t1c_launch.py` | 起動役。区間を順に始め、10秒ごとに記録し、止め、終了記録を書く |
+| `scripts/t1c_prepare.py` | 各部分の設定ファイルを、固定したものと確定した記録から作る。区間は実行しない |
 | `scripts/t1c_watch.py` | Windows側の見張りと、Windowsの記録の書き出し。Windowsの標準のPythonで動く |
 | `scripts/t1c_judge.py` | 止まった試行の証拠を集め、環境が原因と認めた時だけ記録する |
 
@@ -154,6 +155,20 @@ ROOT/judged/000001.json    環境が原因の停止と認めた記録（原因�
 - **計測の3区間**（`measure`・`repeat-m0`・`measure-stable`）には、見積もりの元になる値がまだない。残りの見込みとの比較はせず、
   上限の残りだけを使える時間とする。
 - **本比較のseedを予約する前**にも、同じ計算で、Kブロックが収まるかを確かめられる。
+
+## 設定ファイルを作る
+
+```text
+python -B -m scripts.t1c_prepare asking LOCAL OUT --artifact STAGE_B        聞き直しの前
+python -B -m scripts.t1c_prepare stable LOCAL OUT --before ASKING_CONFIG    最終モデルが決まった後
+python -B -m scripts.t1c_prepare main LOCAL OUT --before STABLE_CONFIG      足切りの判定と、K seedの予約の後
+```
+
+- `LOCAL` に書くのは、置き場所、版、予約の番号、判定の時間だけ。seed・ハッシュ・Kは手で書かない。seedは台帳の予約から、
+  M0と教材は段階Bの記録から、最終モデルとKは確定した区間から取る。
+- 段階Bの記録は、レビュー済みの3つのハッシュ（一覧・凍結記録・範囲）と照合し、範囲・幅・epoch数・件数・教師が、
+  段階Cの固定値と同じことを確かめる。写すのはM0とTRAINの教材だけで、段階Bのほかの置き場所は設定に残らない。
+- 書いた設定は、起動役と同じ検査で読み直す。
 
 ## 起動役
 
