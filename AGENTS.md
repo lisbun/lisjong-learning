@@ -1,6 +1,8 @@
 # lisjong-learning agent workflow
 
-## 新規Learning
+## 担当範囲
+
+担当は進行中のT1（[Project #155](https://github.com/lisbun/lisjong-project/issues/155)）の完了または中止まで。その後は履歴として残し、新規開発をしない。今後のAI開発は[lisjong](https://github.com/lisbun/lisjong)に集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。T1の終了後に、使う部分だけをlisjongへMITで移す。牌譜・学習データ・モデルは移さない。
 
 - READMEと今回のIssueを読み、関係するProject #74 / #84 / #86を必要な範囲で参照する。全履歴の巡回は不要。
 - 小さな縦切りの実装を優先する。実際に対局できるAIを早期に作る。汎用基盤・大量のIssue・固定の多段階承認を先行させない。
