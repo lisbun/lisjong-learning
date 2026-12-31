@@ -82,4 +82,4 @@ commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実
 
 ## 公開範囲
 
-ソースコードと文書を公開して開発する。牌譜・学習データ・学習済みモデルの公開は別判断とし、Issue・PRの添付やActionsログにも含めない。今回の公開に伴うライセンスの新規付与・変更はない。
+ソースコードと文書を公開して開発する。牌譜・学習データ・学習済みモデルの公開は別判断とし、Issue・PRの添付やActionsログにも含めない。公開に伴うライセンスの新規付与・変更はない。ただし、lisjongへ移す自作のソースコードと文書は、移した先でMITとして公開する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)）。
