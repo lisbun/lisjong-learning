@@ -2,7 +2,7 @@
 
 A Rust-first Mahjong AI focused on playing strength, interpretability, and explainable decision-making.
 
-> **開発場所の変更（2026-12-31）** 担当は進行中のT1（[Project #155](https://github.com/lisbun/lisjong-project/issues/155)）の完了または中止まで。その後は履歴として残し、新規開発をしない。今後のAI開発は[lisjong](https://github.com/lisbun/lisjong)に集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。
+> **開発場所の変更（2026-12-31）** T1（[Project #155](https://github.com/lisbun/lisjong-project/issues/155)）は2027-01-01に完了した。ここは履歴として残し、新規開発をしない。今後のAI開発は[lisjong](https://github.com/lisbun/lisjong)に集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。
 
 ## 目的
 
@@ -29,7 +29,7 @@ RiichiLabの公開牌譜から学習し、強さと人間にとって有用な�
 - [lisjong-arena](https://github.com/lisbun/lisjong-arena): 対局実行、牌譜再構築、棋力評価。
 - [lisjong-play](https://github.com/lisbun/lisjong-play): 人間との対局・UI。
 
-既存コードの一括移管やエンジン・Arenaの再実装は目的としない。既存Stable・稼働botは新規開発によって変更しない。責務は[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)に従う。T1の訓練と推論の意味・解析・説明はここで管理し、実行・観測・比較はArena、ルールはengineが担う。AI coreからArenaへの逆依存やprivate実装の無断公開を避ける。
+既存コードの一括移管やエンジン・Arenaの再実装は目的としない。既存Stable・稼働botは新規開発によって変更しない。責務は[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)に従う。T1の訓練と推論の意味・解析・説明の記録はここに残し、実行・観測・比較はArena、ルールはengineが担う。AI coreからArenaへの逆依存やprivate実装の無断公開を避ける。
 
 ## Policy状態
 
@@ -72,7 +72,7 @@ python -B -m unittest -v adapters.test_discard adapters.test_process adapters.te
 
 [Issue #32](https://github.com/lisbun/lisjong-learning/issues/32)（同じ計画のT1段階B）の[Miai Bの手を小さなNNに教える部品](docs/t1b-teacher-b.md)は、[requirements-torch.txt](requirements-torch.txt) のPyTorch CPU版を加え、`cargo build --release --locked` の後に、同じPYTHONPATHで `python -B -m unittest scripts.test_t1b_rules scripts.test_t1b_fit scripts.test_t1b_run scripts.test_t1b_launch` で試験する。**実牌譜の読込、本物の教師への問い合わせ、本計算は、固定した実行票と個別承認があるまで行わない。**
 
-[Issue #35](https://github.com/lisbun/lisjong-learning/issues/35)（同じ計画のT1段階C）の[聞き直しとやり直しの部品](docs/t1c-asking-again.md)は、標準ライブラリだけで動き、`python3 -m unittest scripts.test_t1c_store scripts.test_t1c_retry scripts.test_t1c_plan` で試験する。実装中で、本物の教師・モデル・対局には使っていない。
+[Issue #35](https://github.com/lisbun/lisjong-learning/issues/35)（同じ計画のT1段階C）の[聞き直しとやり直しの部品](docs/t1c-asking-again.md)は、標準ライブラリだけで動き、`python3 -m unittest scripts.test_t1c_store scripts.test_t1c_retry scripts.test_t1c_plan` で試験する。T1の実行と結果は[Project #155](https://github.com/lisbun/lisjong-project/issues/155)に記録した。
 
 ## 変更の検査
 
