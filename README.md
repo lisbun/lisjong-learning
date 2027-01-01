@@ -2,6 +2,8 @@
 
 A Rust-first Mahjong AI focused on playing strength, interpretability, and explainable decision-making.
 
+> **開発場所の変更（2026-12-31）** 担当は進行中のT1（[Project #155](https://github.com/lisbun/lisjong-project/issues/155)）の完了または中止まで。その後は履歴として残し、新規開発をしない。今後のAI開発は[lisjong](https://github.com/lisbun/lisjong)に集約する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)、移行は[Project #175](https://github.com/lisbun/lisjong-project/issues/175)）。
+
 ## 目的
 
 RiichiLabの公開牌譜から学習し、強さと人間にとって有用な局面解析・判断説明を兼ね備えた麻雀AIを新規開発する。棋力と解析能力にはそれぞれ独立した価値がある。
@@ -27,7 +29,7 @@ RiichiLabの公開牌譜から学習し、強さと人間にとって有用な�
 - [lisjong-arena](https://github.com/lisbun/lisjong-arena): 対局実行、牌譜再構築、棋力評価。
 - [lisjong-play](https://github.com/lisbun/lisjong-play): 人間との対局・UI。
 
-既存コードの一括移管やエンジン・Arenaの再実装は目的としない。既存Stable・稼働botは新規開発によって変更しない。責務は[Project #75](https://github.com/lisbun/lisjong-project/issues/75)に従う。訓練と推論の意味・解析・説明はここで管理し、実行・観測・比較はArena、ルールはengineが担う。AI coreからArenaへの逆依存やprivate実装の無断公開を避ける。
+既存コードの一括移管やエンジン・Arenaの再実装は目的としない。既存Stable・稼働botは新規開発によって変更しない。責務は[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)に従う。T1の訓練と推論の意味・解析・説明はここで管理し、実行・観測・比較はArena、ルールはengineが担う。AI coreからArenaへの逆依存やprivate実装の無断公開を避ける。
 
 ## Policy状態
 
@@ -80,4 +82,4 @@ commit前にリポジトリ直下で `python -I scripts/check_tracked.py` を実
 
 ## 公開範囲
 
-ソースコードと文書を公開して開発する。牌譜・学習データ・学習済みモデルの公開は別判断とし、Issue・PRの添付やActionsログにも含めない。今回の公開に伴うライセンスの新規付与・変更はない。
+ソースコードと文書を公開して開発する。牌譜・学習データ・学習済みモデルの公開は別判断とし、Issue・PRの添付やActionsログにも含めない。公開に伴うライセンスの新規付与・変更はない。ただし、lisjongへ移す自作のソースコードと文書は、移した先でMITとして公開する（[Project ADR 0014](https://github.com/lisbun/lisjong-project/blob/main/docs/decisions/0014-consolidate-ai-development-in-lisjong.md)）。
